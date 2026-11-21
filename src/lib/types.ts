@@ -1,0 +1,256 @@
+export type PlanId = 'free' | 'gold' | 'platinum';
+
+export interface Profile {
+  id: number;
+  firstName: string;
+  gender: string;
+  seeking: string;
+  age: number;
+  birthdate?: string;
+  country: string;
+  city: string;
+  originCountry: string;
+  headline: string;
+  bio: string;
+  profession: string;
+  education: string;
+  heightCm: number | null;
+  languages: string[];
+  interests: string[];
+  religion: string;
+  children: string;
+  smoking: string;
+  drinking: string;
+  relationshipGoal: string;
+  avatar: string;
+  photos: string[];
+  verified: boolean;
+  online: boolean;
+  lastActive: string | null;
+  prefAgeMin?: number;
+  prefAgeMax?: number;
+  prefCountries?: string[];
+  plan?: PlanId;
+  compatibility?: number;
+  sharedInterests?: string[];
+  sharedLanguages?: string[];
+  likedByMe?: 'like' | 'super' | null;
+  passedByMe?: boolean;
+  matched?: boolean;
+  matchedAt?: string | null;
+  conversationId?: number | null;
+  canMessage?: boolean;
+  locked?: boolean;
+  likedAt?: string;
+  kind?: 'like' | 'super';
+}
+
+export interface User {
+  id: number;
+  email: string;
+  plan: PlanId;
+  planExpires: string | null;
+  autoRenew: boolean;
+  incognito: boolean;
+  notifPrefs: {
+    matches?: boolean;
+    messages?: boolean;
+    likes?: boolean;
+    newsletter?: boolean;
+  };
+  createdAt: string;
+}
+
+export interface Stats {
+  unreadNotifications: number;
+  unreadMessages: number;
+  likesYou: number;
+  matches: number;
+}
+
+export interface MeResponse {
+  user: User;
+  profile: Profile;
+  stats: Stats;
+}
+
+export interface AuthResponse extends MeResponse {
+  token: string;
+}
+
+export interface ProfileListResponse {
+  profiles: Profile[];
+  total: number;
+  page: number;
+  pages: number;
+  likesRemaining: number | null;
+  dailyLikeLimit: number;
+}
+
+export interface ProfileDetailResponse {
+  profile: Profile;
+}
+
+export interface LikeResponse {
+  ok: boolean;
+  matched: boolean;
+  matchedNow: boolean;
+  conversationId: number | null;
+  likesRemaining: number | null;
+}
+
+export interface LikesReceivedResponse {
+  items: Profile[];
+  count: number;
+  locked: boolean;
+}
+
+export interface Message {
+  id: number;
+  senderId: number;
+  body: string;
+  createdAt: string;
+  readAt: string | null;
+  mine: boolean;
+}
+
+export interface Conversation {
+  id: number;
+  createdAt: string;
+  lastMessageAt: string | null;
+  other: Profile;
+  lastMessage: Message | null;
+  unreadCount: number;
+  matched: boolean;
+  canMessage: boolean;
+}
+
+export interface ConversationListResponse {
+  items: Conversation[];
+}
+
+export interface MessagesResponse {
+  messages: Message[];
+  other: Profile | null;
+  matched: boolean;
+  canMessage: boolean;
+  meet?: MeetInfo | null;
+}
+
+export interface MeetPackageItem {
+  id: string;
+  label: string;
+  detail: string;
+}
+
+export interface MeetInfo {
+  id: number;
+  conversationId: number;
+  status: 'proposed' | 'accepted' | 'funded' | 'declined';
+  proposedBy: number;
+  mine: boolean;
+  package: MeetPackageItem[];
+  createdAt: string;
+  decidedAt: string | null;
+  fundedAt: string | null;
+  other: { id: number; firstName: string; avatar: string } | null;
+}
+
+export interface MatchItem {
+  matchId: number;
+  matchedAt: string;
+  profile: Profile;
+  conversationId: number | null;
+  lastMessage: Message | null;
+  unreadCount: number;
+  lastActivity: string;
+}
+
+export interface MatchesResponse {
+  items: MatchItem[];
+  count: number;
+}
+
+export interface NotificationItem {
+  id: number;
+  type: string;
+  title: string;
+  body: string;
+  link: string;
+  read: boolean;
+  createdAt: string;
+}
+
+export interface NotificationsResponse {
+  items: NotificationItem[];
+  unread: number;
+}
+
+export interface PlanPrice {
+  total: number;
+  perMonth: number;
+}
+
+export interface Plan {
+  id: PlanId;
+  name: string;
+  tagline: string;
+  currency?: string;
+  features: string[];
+  prices?: Record<string, PlanPrice>;
+}
+
+export interface BillingRecord {
+  id: number;
+  plan: PlanId;
+  months: number;
+  amount: number;
+  currency: string;
+  status: string;
+  createdAt: string;
+}
+
+export interface BillingResponse {
+  plans: Record<PlanId, Plan>;
+  current: { plan: PlanId; planExpires: string | null; autoRenew: boolean };
+  history: BillingRecord[];
+}
+
+export interface AppConfig {
+  interests: string[];
+  languages: string[];
+  countries: string[];
+  genders: string[];
+  seeking: string[];
+  goals: string[];
+  plans: Record<PlanId, Plan>;
+  dailyLikeLimit: number;
+}
+
+export interface RegisterPayload {
+  firstName: string;
+  email: string;
+  password: string;
+  gender: string;
+  seeking: string;
+  birthdate: string;
+  country: string;
+  city: string;
+  originCountry?: string;
+  headline?: string;
+  bio?: string;
+  profession?: string;
+  education?: string;
+  heightCm?: number;
+  languages?: string[];
+  interests?: string[];
+  religion?: string;
+  children?: string;
+  smoking?: string;
+  drinking?: string;
+  relationshipGoal?: string;
+  avatar?: string;
+  prefAgeMin?: number;
+  prefAgeMax?: number;
+  prefCountries?: string[];
+}

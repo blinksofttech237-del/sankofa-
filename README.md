@@ -1,0 +1,158 @@
+# Sankofa — Rencontres afro & diaspora
+
+Application de rencontres full-stack complète, en français, inspirée des codes des plateformes de rencontres afro-diasporiques (référence d'étude : AfroIntroductions). Le produit, la marque **Sankofa**, les textes, les illustrations et les données sont originaux. Ce projet est une démonstration : aucun paiement réel n'est effectué et aucune affiliation avec AfroIntroductions n'existe.
+
+## Démarrage rapide
+
+Prérequis : **Node.js 22+** et un projet **Supabase** (PostgreSQL).
+
+1. Copiez `.env.example` vers `.env.local` et renseignez la chaîne de connexion `DATABASE_URL` (pooler Session, port 5432) ainsi que les clés Supabase. Ce fichier est ignoré par git et chargé automatiquement au démarrage.
+2. Initialisez la base :
+
+```bash
+npm install
+npm run db:check  # teste la connexion, crée les tables si besoin
+npm run seed      # ou npm run migrate pour reprendre les données SQLite existantes
+npm run dev       # API sur http://localhost:4000 + Vite sur http://localhost:5173
+```
+
+Ouvrez ensuite <http://localhost:5173>. Le serveur Express est le seul à parler à Postgres (rôle `postgres`, via `DATABASE_URL`) : les tables ont la RLS activée sans policy, donc les clés `publishable`/`anon` ne peuvent ni lire ni écrire.
+
+### Compte de démonstration
+
+| E-mail | Mot de passe |
+| --- | --- |
+| `demo@sankofa.app` | `Sankofa2026!` |
+
+Le compte Kofi arrive avec des matchs, trois conversations, des likes reçus et des notifications. Les profils de démonstration (`*@sankofa.demo`) répondent automatiquement aux messages après quelques secondes.
+
+## Scripts
+
+| Commande | Rôle |
+| --- | --- |
+| `npm run dev` | Lance l'API et le client Vite en parallèle |
+| `npm run dev:server` | API seule, avec rechargement à chaud |
+| `npm run dev:client` | Client Vite seul (proxy `/api` et `/uploads` vers 4000) |
+| `npm run seed` | Réinitialise la base de démonstration (`--force`) |
+| `npm run migrate` | Copie les données de `data/sankofa.db` vers Supabase |
+| `npm run db:check` | Vérifie la connexion Postgres et l'état des tables |
+| `npm run build` | Build de production dans `dist/` |
+| `npm start` | Sert l'API (et `dist/` s'il existe) |
+| `npm run typecheck` | Vérification TypeScript stricte |
+
+Variables utiles : `PORT` (défaut `4000`), `DATABASE_URL`, `AUTH_SECRET` (sinon généré dans `data/secret.key`), `ADMIN_EMAIL` / `ADMIN_PASSWORD` (compte admin initial), `PGPOOL_MAX` (défaut `12`).
+
+## Fonctionnalités
+
+**Site public** — landing éditoriale (héro, compatibilité, témoignages, formules, FAQ), pages Histoires, Sécurité, Tarifs, Connexion, Inscription.
+
+**Inscription en 4 étapes** — compte, identité (âge ≥ 18 ans, ville, pays), profil (≥ 3 centres d'intérêt, langues, métier), préférences et consentement, avec aperçu de profil en direct.
+
+**Découverte** — recherche texte, genre, tranche d'âge, pays, projet de relation, centres d'intérêt, en ligne, vérifiés, masquer les profils déjà likés ; tris compatibilité / activité / nouveauté / âge ; pagination et panneau de filtres mobile.
+
+**Profils & compatibilité** — score de compatibilité calculé (intérêts, langues, projet, origine, âge), galerie photos, badges vérifié/en ligne, signalement et blocage.
+
+**Likes & matchs** — like, coup de cœur (réservé aux abonnés), passe, quota de 15 likes/jour en formule gratuite, likes reçus floutés pour les comptes Standard, matchs réciproques avec modale de célébration, onglets « Likes reçus », « Mes likes », « Matchs ».
+
+**Messagerie** — conversations avec non-lus, recherche, envoi (Entrée ou bouton), polling des nouveaux messages, accusés de lecture, notifications. Écrire à un non-match est réservé à Gold/Platinum ; les matchs restent toujours joignables.
+
+**Sans portefeuille** — les membres n'ont ni solde ni cagnotte à alimenter : les abonnements Gold (2 $/mois) et Platinum (3 $/mois) sont débités automatiquement chaque mois, et les rencontres sélectionnées sont intégralement financées par Sankofa.
+
+**Rencontres financées par Sankofa** — depuis une conversation avec un match, l'un des partenaires propose une rencontre. Quand l'autre confirme, le couple entre dans le **tirage Sankofa** (statut « en tirage »). Depuis le back-office, l'équipe lance un tirage aléatoire : plusieurs couples sont sélectionnés et leur rencontre passe au statut « financée ». Sankofa prend alors en charge **voyage, hôtel, dîner aux chandelles et sécurité**, puis contacte le couple pour organiser le moment.
+
+**Notifications** — centre d'alertes (likes, matchs, messages, système), compteurs dans la barre latérale et le mobile, tout marquer comme lu.
+
+**Abonnements** — Gold à **2 $/mois** et Platinum à **3 $/mois**, débit automatique mensuel simulé sur la carte enregistrée (aucune donnée bancaire transmise), historique de facturation en USD, changement de formule et désactivation du renouvellement.
+
+**Paramètres** — profil et identité, galerie photos (photo principale, ajout/suppression), préférences de rencontre, confidentialité et notifications, mode incognito (Platinum), mot de passe, comptes bloqués, abonnement, suppression de compte.
+
+**Coque applicative** — barre latérale desktop, navigation mobile fixe, recherche globale, menu utilisateur, toasts, modales accessibles, mode réduit pour les animations.
+
+## Back-office
+
+L’administration est accessible sur <http://localhost:5173/admin> (connexion dédiée, séparée des comptes membres).
+
+| E-mail | Mot de passe |
+| --- | --- |
+| `admin@sankofa.app` | `AdminSankofa2026!` |
+
+Ce compte est créé automatiquement au démarrage uniquement si la table `admins` est vide. Changez ces valeurs avec `ADMIN_EMAIL` et `ADMIN_PASSWORD` avant le premier lancement, puis modifiez le mot de passe depuis **Administrateurs**. La session admin utilise un jeton HMAC distinct (`sankofa.adminToken`), valable 12 heures.
+
+**Pages disponibles**
+
+| Page | Contenu |
+| --- | --- |
+| Tableau de bord | KPI communauté, activité sur 14 jours, répartition des offres et pays, signalements, rencontres et audit récents |
+| Membres | Recherche et filtres (offre, statut), fiche complète : profil, abonnement, relations, vérification, suspension/réactivation, changement d’offre, suppression |
+| Modération | File de signalements (ouverts, traités, classés) avec note de résolution |
+| Rencontres | Couples en tirage et rencontres financées, **tirage aléatoire** (1 à 5 couples), statut de suivi (à traiter, contact établi, planifiée, réalisée, annulée) et note interne ; le couple est notifié à chaque changement |
+| Abonnements | Revenus en USD, membres premium, renouvellement auto, panier moyen et historique des paiements |
+| Communication | Diffusion de notifications ciblée (tous, actifs, Standard, Gold, Platinum, vérifiés, suspendus) avec compteur de destinataires et confirmation |
+| Journal d’audit | Traçabilité de chaque action sensible, recherche et export CSV de la page |
+| Administrateurs | Équipe et rôles — réservé aux super administrateurs |
+
+**Rôles** : `superadmin` (tout, dont la gestion des accès), `moderator` (modération, membres, rencontres), `support` (consultation et assistance). Les mots de passe admin sont hachés avec `scrypt` ; le login est limité à 8 échecs par 10 minutes et par IP. Chaque action d’administration alimente `admin_audit`. Les données sensibles restent côté serveur : la clé `service_role` n’est jamais exposée au navigateur.
+
+## Architecture
+
+```
+server/
+  index.js      API Express (auth, profils, likes, matchs, conversations, rencontres, facturation, réglages)
+  admin.js      API et règles du back-office (/api/admin), tirages, audit, rôles
+  db.js         Pool Postgres (Supabase), helpers (matching, compatibilité, quotas), transactions
+  schema.sql    Schéma des 14 tables + RLS activée
+  auth.js       scrypt + jetons HMAC (membres et administrateurs)
+  seed.js       Données de démonstration
+  migrate.js    Import des données SQLite vers Supabase
+  check.js      Diagnostic de connexion
+  seedData.js   Profils, textes, avatars
+  avatars.js    Génération d'avatars SVG illustrés
+src/
+  admin/        Back-office : AdminLogin, AdminLayout, Dashboard, Membres, Modération,
+                Rencontres (tirage), Abonnements, Communication, Audit, Administrateurs
+  pages/        Landing, Register, Login, Discover, ProfileDetail, Matches, Messages,
+                Notifications, Pricing, Settings, Histoires, Sécurité, NotFound
+  components/   AppShell, PublicLayout, ProfileCard, MatchModal, UpgradeDialog, Modal, Avatar…
+  context/      AuthContext (session + utilisateur), ToastContext
+  lib/          api.ts (client typé), types.ts, utils.ts
+  styles.css    Design system complet (tokens, composants, responsive)
+  admin/admin.css  Styles dédiés au back-office
+public/avatars/ Avatars SVG générés (profils de démo)
+data/           Base SQLite d'origine (migrable) et secret de session
+```
+
+### API (aperçu)
+
+- `POST /api/auth/register`, `POST /api/auth/login`, `GET /api/auth/me`, réinitialisation simulée
+- `GET /api/config` (pays, intérêts, langues, formules publiques)
+- `GET /api/profiles`, `GET /api/profiles/:id`, `POST /api/profiles/:id/like`, `POST /api/profiles/:id/pass`, signalement, blocage
+- `GET /api/matches`, `GET /api/likes/received`, `GET /api/likes/sent`
+- `GET/POST /api/conversations`, messages, lecture
+- `POST /api/conversations/:id/meet`, `POST /api/meets/:id/accept` (entrée dans le tirage Sankofa), `POST /api/meets/:id/decline`
+- `GET /api/notifications`, marquage lu
+- `GET /api/billing`, `POST /api/billing/checkout`, `POST /api/billing/auto-renew`
+- `PATCH /api/me/profile`, photos, préférences, confidentialité, mot de passe, suppression
+- `POST /api/admin/auth/login`, `GET /api/admin/dashboard`, membres (détail, vérification, suspension, offre, suppression)
+- `GET /api/admin/reports`, `POST /api/admin/reports/:id/resolve`, `GET /api/admin/meets`, `POST /api/admin/meets/draw` (tirage aléatoire), `PATCH /api/admin/meets/:id`, abonnements
+- `POST /api/admin/broadcast`, `GET /api/admin/audit`, gestion des administrateurs (superadmin)
+- Fichiers servis : `/avatars/*`, `/uploads/*`
+
+L'authentification utilise un jeton porteur signé (HMAC) stocké dans `localStorage` (`sankofa.token`). Les mots de passe sont hachés avec `scrypt` + sel aléatoire.
+
+## Limites assumées (démonstration)
+
+- Paiement entièrement simulé : aucune intégration Stripe/PSP, aucune coordonnée bancaire envoyée.
+- Le renouvellement des abonnements (2 $/mois Gold, 3 $/mois Platinum) est un débit automatique simulé au moment où l’abonnement expire si le renouvellement est activé ; les écritures de facturation en USD sont réelles dans Postgres.
+- Le tirage Sankofa est déclenché manuellement depuis le back-office (`POST /api/admin/meets/draw`, 1 à 5 couples, sélection `ORDER BY RANDOM()`). Aucun tirage planifié automatique n’est mis en place dans cette démonstration.
+- Pas de Supabase Auth, Storage ni Edge Functions : l'authentification est gérée par Express (scrypt + HMAC) et le serveur se connecte à Postgres avec le rôle `postgres` via `DATABASE_URL`. Ne jamais exposer `SUPABASE_SERVICE_ROLE_KEY` au navigateur (aucun préfixe `VITE_`).
+- RLS activée sur toutes les tables sans policy : tout accès passe par l'API. Les fichiers uploadés restent sur le disque local (`server/uploads`), sans CDN ni modération automatique.
+- La base de démonstration est mono-instance (pas de file d'attente ni de cache distribué).
+- Pas d'e-mails transactionnels (vérification, réinitialisation) ; le flux de réinitialisation est simulé.
+- Les profils de démonstration répondent via un script côté serveur ; il ne s'agit pas d'un vrai moteur conversationnel.
+- Aucune modération automatisée des contenus ; signalement et blocage sont fonctionnels.
+- Le back-office utilise une authentification applicative (HMAC, 12 h) sans 2FA ni SSO. La désactivation d’un administrateur prend effet immédiatement, mais un jeton volé reste valable jusqu’à expiration. La création du compte initial repose sur `ADMIN_EMAIL` / `ADMIN_PASSWORD` : changez le mot de passe après la première connexion.
+- Les diffusions créent une notification par destinataire dans l’application ; aucun e-mail ni SMS n’est envoyé.
+
+## Crédits
+
+Direction artistique, textes et code originaux. Avatars SVG générés pour la démonstration. Polices Fraunces et Manrope via Google Fonts.

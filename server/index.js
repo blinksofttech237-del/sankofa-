@@ -1,0 +1,1374 @@
+import express from 'express';
+import cors from 'cors';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import {
+  UPLOAD_DIR,
+  areBlocked,
+  compatibility,
+  conversationForUser,
+  db,
+  findConversation,
+  findMatch,
+  getProfileRow,
+  getUserByEmail,
+  getUserById,
+  initDb,
+  likesRemaining,
+  likesYouRows,
+  mapProfile,
+  otherParticipant,
+  parseJSON,
+  publicUser,
+  transaction,
+  unreadCounts,
+} from './db.js';
+import { authRequired, createToken, hashPassword, verifyPassword } from './auth.js';
+import adminRouter, { ensureDefaultAdmin } from './admin.js';
+import { seedIfEmpty } from './seed.js';
+import {
+  COUNTRIES,
+  GENDERS,
+  INTERESTS,
+  LANGUAGES,
+  RELATIONSHIP_GOALS,
+  SEEKING,
+} from './seedData.js';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const PORT = process.env.PORT || 4000;
+const DAILY_LIKE_LIMIT = 15;
+
+const MEET_PACKAGE = [
+  { id: 'travel', label: 'Voyage', detail: 'Trajets aller-retour organisés par Sankofa' },
+  { id: 'hotel', label: 'Hôtel', detail: 'Hébergement réservé et entièrement pris en charge' },
+  { id: 'dinner', label: 'Dîner aux chandelles', detail: 'Table privée et expérience romantique' },
+  { id: 'security', label: 'Sécurité', detail: 'Accompagnement et sécurité assurés par la plateforme' },
+];
+
+const PLANS = {
+  free: {
+    id: 'free',
+    name: 'Standard',
+    tagline: 'Pour commencer sereinement',
+    features: [
+      'Profil complet et vérifiable',
+      'Découverte et filtres de base',
+      '15 likes par jour',
+      'Messagerie avec vos matchs',
+      'Rencontres éligibles au financement Sankofa',
+    ],
+  },
+  gold: {
+    id: 'gold',
+    name: 'Gold',
+    tagline: 'Le plus choisi par nos membres',
+    currency: 'USD',
+    prices: {
+      1: { total: 2, perMonth: 2 },
+    },
+    features: [
+      'Messagerie avec tous les profils',
+      'Voir qui vous a liké',
+      'Likes illimités et coups de cœur',
+      'Filtres avancés',
+      'Accusés de lecture',
+      'Badge Gold sur votre profil',
+    ],
+  },
+  platinum: {
+    id: 'platinum',
+    name: 'Platinum',
+    tagline: 'Pour vivre l’expérience complète',
+    currency: 'USD',
+    prices: {
+      1: { total: 3, perMonth: 3 },
+    },
+    features: [
+      'Tout ce que Gold inclut',
+      'Mode incognito',
+      'Priorité dans les suggestions',
+      'Soutien prioritaire',
+      'Badge Platinum sur votre profil',
+    ],
+  },
+};
+
+const app = express();
+app.disable('x-powered-by');
+app.use(cors());
+app.use(express.json({ limit: '10mb' }));
+app.use((req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  next();
+});
+app.use('/uploads', express.static(UPLOAD_DIR, { fallthrough: true, maxAge: '7d' }));
+
+const h = (fn) => (req, res, next) => {
+  Promise.resolve(fn(req, res, next)).catch((err) => {
+    console.error('[api]', err);
+    if (!res.headersSent) res.status(500).json({ error: 'Une erreur interne est survenue.' });
+    else next(err);
+  });
+};
+
+const isoNow = () => new Date().toISOString();
+const clean = (value, max = 200) => (typeof value === 'string' ? value.trim().slice(0, max) : '');
+const isEmail = (value) => /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(String(value || ''));
+const asBool = (value) => value === true || value === 1 || value === '1';
+
+function allowedAvatar(value, gender) {
+  if (typeof value === 'string' && (/^\/avatars\/[a-zA-Z0-9._-]+\.svg$/.test(value) || /^\/uploads\/[a-zA-Z0-9._-]+\.(png|jpe?g|webp)$/.test(value))) {
+    return value;
+  }
+  const letter = gender === 'Homme' ? 'h' : gender === 'Non-binaire' ? 'n' : 'f';
+  return `/avatars/default-${letter}-1.svg`;
+}
+
+async function normalizePlan(user) {
+  if (!user) return user;
+  if (user.plan === 'free' || !user.plan_expires) return user;
+  if (new Date(user.plan_expires).getTime() >= Date.now()) return user;
+
+  // Sans portefeuille, le renouvellement est un débit automatique simulé sur la carte enregistrée.
+  const plan = PLANS[user.plan];
+  const months = user.plan_months || 1;
+  const perMonth = plan?.prices?.[1]?.perMonth;
+  if (!user.auto_renew || !plan || !perMonth) {
+    await db
+      .prepare("UPDATE users SET plan = 'free', plan_expires = NULL, plan_months = NULL, auto_renew = 0 WHERE id = ?")
+      .run(user.id);
+    return getUserById(user.id);
+  }
+
+  const amount = perMonth * months;
+  const base = new Date(Math.max(new Date(user.plan_expires).getTime(), Date.now()));
+  const expires = new Date(base);
+  expires.setMonth(expires.getMonth() + months);
+  await transaction(async (tx) => {
+    await tx.run('UPDATE users SET plan_expires = ?, auto_renew = 1 WHERE id = ?', expires.toISOString(), user.id);
+    await tx.run(
+      'INSERT INTO billing (user_id, plan, months, amount, currency, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      user.id,
+      user.plan,
+      months,
+      amount,
+      'USD',
+      'paid',
+      isoNow(),
+    );
+  });
+  await notify(
+    user.id,
+    'system',
+    `Abonnement ${plan.name} renouvelé`,
+    `Débit automatique simulé de ${amount.toLocaleString('fr-FR')} $ — formule ${plan.name} reconduite pour ${months} mois.`,
+    '/parametres?tab=abonnement',
+  );
+  return getUserById(user.id);
+}
+
+function planInfo(user) {
+  return {
+    plan: user.plan,
+    planExpires: user.plan_expires,
+    autoRenew: !!user.auto_renew,
+  };
+}
+
+async function mePayload(userId) {
+  const user = await normalizePlan(await getUserById(userId));
+  if (!user) return null;
+  const profile = mapProfile(await getProfileRow(userId));
+  const unread = await unreadCounts(userId);
+  const matchesRows = await dbMatches(userId);
+  const matches = matchesRows.length;
+  const hasMatchIds = new Set(matchesRows.map((m) => m.otherId));
+  const likes = (await likesYouRows(userId)).filter((l) => !hasMatchIds.has(l.from_user));
+  return {
+    user: { ...publicUser(user), ...planInfo(user) },
+    profile,
+    stats: {
+      unreadNotifications: unread.notifications,
+      unreadMessages: unread.messages,
+      likesYou: likes.length,
+      matches,
+    },
+  };
+}
+
+async function dbMatches(userId) {
+  const rows = await db.prepare('SELECT * FROM matches WHERE user_a = ? OR user_b = ?').all(userId, userId);
+  const items = [];
+  for (const m of rows) {
+    const otherId = m.user_a === userId ? m.user_b : m.user_a;
+    if (!(await areBlocked(userId, otherId))) items.push({ match: m, otherId });
+  }
+  return items;
+}
+
+async function profileWithMeta(row, viewerId) {
+  const viewer = mapProfile(await getProfileRow(viewerId));
+  const profile = mapProfile(row);
+  if (!profile) return null;
+  const liked = await db.prepare('SELECT kind FROM likes WHERE from_user = ? AND to_user = ?').get(viewerId, profile.id);
+  const passed = await db.prepare('SELECT 1 AS x FROM passes WHERE from_user = ? AND to_user = ?').get(viewerId, profile.id);
+  const match = await findMatch(viewerId, profile.id);
+  const conv = await findConversation(viewerId, profile.id);
+  const user = await getUserById(viewerId);
+  const sharedInterests = viewer ? viewer.interests.filter((i) => profile.interests.includes(i)) : [];
+  const sharedLanguages = viewer ? viewer.languages.filter((l) => profile.languages.includes(l)) : [];
+  return {
+    ...profile,
+    compatibility: compatibility(viewer, profile),
+    sharedInterests,
+    sharedLanguages,
+    likedByMe: liked?.kind || null,
+    passedByMe: !!passed,
+    matched: !!match,
+    matchedAt: match?.created_at || null,
+    conversationId: conv?.id || null,
+    canMessage: !!match || user.plan !== 'free',
+    locked: false,
+  };
+}
+
+function notify(userId, type, title, body, link = '/') {
+  return db.prepare(
+    'INSERT INTO notifications (user_id, type, title, body, link, read_at, created_at) VALUES (?, ?, ?, ?, ?, NULL, ?)',
+  ).run(userId, type, title, body, link, isoNow());
+}
+
+async function wantsNotifications(userId, key) {
+  const user = await getUserById(userId);
+  const prefs = parseJSON(user?.notif_prefs || '{}', {});
+  return prefs[key] !== false;
+}
+
+async function meetView(row, userId) {
+  if (!row) return null;
+  const otherId = row.user_a === userId ? row.user_b : row.user_a;
+  const otherRow = await getProfileRow(otherId);
+  return {
+    id: row.id,
+    conversationId: row.conversation_id,
+    status: row.status,
+    proposedBy: row.proposed_by,
+    mine: row.proposed_by === userId,
+    package: MEET_PACKAGE,
+    createdAt: row.created_at,
+    decidedAt: row.decided_at,
+    fundedAt: row.funded_at || null,
+    other: otherRow
+      ? { id: otherRow.user_id, firstName: otherRow.first_name, avatar: otherRow.avatar }
+      : null,
+  };
+}
+
+function meetForConversation(convId) {
+  return db.prepare('SELECT * FROM meets WHERE conversation_id = ?').get(convId);
+}
+
+async function getConversationPayload(convId, userId) {
+  const conv = await conversationForUser(convId, userId);
+  if (!conv) return null;
+  const otherId = otherParticipant(conv, userId);
+  if (await areBlocked(userId, otherId)) return null;
+  const otherRow = await getProfileRow(otherId);
+  if (!otherRow) return null;
+  const user = await getUserById(userId);
+  const match = await findMatch(userId, otherId);
+  const last = await db
+    .prepare('SELECT * FROM messages WHERE conversation_id = ? ORDER BY created_at DESC LIMIT 1')
+    .get(convId);
+  const unread = (await db
+    .prepare('SELECT COUNT(*) AS n FROM messages WHERE conversation_id = ? AND sender_id != ? AND read_at IS NULL')
+    .get(convId, userId)).n;
+  return {
+    id: conv.id,
+    createdAt: conv.created_at,
+    lastMessageAt: conv.last_message_at,
+    other: await profileWithMeta(otherRow, userId),
+    lastMessage: last
+      ? { id: last.id, senderId: last.sender_id, body: last.body, createdAt: last.created_at, readAt: last.read_at }
+      : null,
+    unreadCount: unread,
+    matched: !!match,
+    canMessage: !!match || user.plan !== 'free',
+  };
+}
+
+function serializeMessage(row, userId) {
+  return {
+    id: row.id,
+    senderId: row.sender_id,
+    body: row.body,
+    createdAt: row.created_at,
+    readAt: row.read_at,
+    mine: row.sender_id === userId,
+  };
+}
+
+function autoReplyPool(city, firstName) {
+  return [
+    `Merci ${firstName}, ça me fait plaisir de te lire.`,
+    "J'aime bien ta façon de voir les choses. Raconte-moi un peu plus.",
+    'Ta journée se passe bien ? Ici, je profite d’un moment calme.',
+    'Je me disais justement que j’aimerais mieux te connaître. Tu es plutôt matin ou soir ?',
+    `Ici à ${city}, la soirée commence à peine. Et chez toi ?`,
+    'Tu écris vite, j’aime bien. Qu’est-ce qui te fait sourire en ce moment ?',
+    'On dirait que tu aimes les belles histoires. Moi aussi.',
+  ];
+}
+
+app.get('/api/health', (req, res) => res.json({ ok: true, name: 'Sankofa API' }));
+
+app.use('/api/admin', adminRouter);
+
+app.get('/api/config', (req, res) => {
+  res.json({
+    interests: INTERESTS,
+    languages: LANGUAGES,
+    countries: COUNTRIES,
+    genders: GENDERS,
+    seeking: SEEKING,
+    goals: RELATIONSHIP_GOALS,
+    plans: PLANS,
+    dailyLikeLimit: DAILY_LIKE_LIMIT,
+  });
+});
+
+app.post('/api/auth/register', h(async (req, res) => {
+  const b = req.body || {};
+  const firstName = clean(b.firstName, 40);
+  const email = clean(b.email, 160).toLowerCase();
+  const password = typeof b.password === 'string' ? b.password : '';
+  const gender = GENDERS.includes(b.gender) ? b.gender : null;
+  const seeking = SEEKING.includes(b.seeking) ? b.seeking : null;
+  const country = COUNTRIES.includes(b.country) ? b.country : null;
+  const city = clean(b.city, 60);
+  const birthdate = typeof b.birthdate === 'string' ? b.birthdate : '';
+  const birth = new Date(birthdate);
+
+  if (firstName.length < 2) return res.status(400).json({ error: 'Indiquez un prénom d’au moins 2 caractères.', field: 'firstName' });
+  if (!isEmail(email)) return res.status(400).json({ error: 'Adresse e-mail invalide.', field: 'email' });
+  if (password.length < 8 || password.length > 72) return res.status(400).json({ error: 'Le mot de passe doit contenir entre 8 et 72 caractères.', field: 'password' });
+  if (!gender) return res.status(400).json({ error: 'Sélectionnez votre genre.', field: 'gender' });
+  if (!seeking) return res.status(400).json({ error: 'Indiquez qui vous recherchez.', field: 'seeking' });
+  if (!country) return res.status(400).json({ error: 'Sélectionnez un pays.', field: 'country' });
+  if (city.length < 2) return res.status(400).json({ error: 'Indiquez votre ville.', field: 'city' });
+  if (Number.isNaN(birth.getTime())) return res.status(400).json({ error: 'Date de naissance invalide.', field: 'birthdate' });
+  const now = new Date();
+  let age = now.getFullYear() - birth.getFullYear();
+  const md = now.getMonth() - birth.getMonth();
+  if (md < 0 || (md === 0 && now.getDate() < birth.getDate())) age -= 1;
+  if (age < 18) return res.status(400).json({ error: 'Vous devez avoir au moins 18 ans.', field: 'birthdate' });
+  if (age > 95) return res.status(400).json({ error: 'Date de naissance invalide.', field: 'birthdate' });
+  if (await getUserByEmail(email)) return res.status(409).json({ error: 'Un compte existe déjà avec cette adresse.', field: 'email' });
+
+  const interests = Array.isArray(b.interests) ? b.interests.filter((i) => INTERESTS.includes(i)).slice(0, 10) : [];
+  const languages = Array.isArray(b.languages) ? b.languages.filter((l) => LANGUAGES.includes(l)).slice(0, 6) : ['Français'];
+  const goal = RELATIONSHIP_GOALS.includes(b.relationshipGoal) ? b.relationshipGoal : 'Relation sérieuse';
+  const avatar = allowedAvatar(b.avatar, gender);
+  const originCountry = COUNTRIES.includes(b.originCountry) ? b.originCountry : country;
+  const prefAgeMin = Math.min(80, Math.max(18, Number(b.prefAgeMin) || 22));
+  const prefAgeMax = Math.min(99, Math.max(prefAgeMin + 1, Number(b.prefAgeMax) || 45));
+  const prefCountries = Array.isArray(b.prefCountries) ? b.prefCountries.filter((c) => COUNTRIES.includes(c)).slice(0, 10) : [];
+  const createdAt = isoNow();
+  const passwordHash = hashPassword(password);
+
+  let userId;
+  try {
+    userId = await transaction(async (tx) => {
+      const inserted = await tx.run(
+        `INSERT INTO users (email, password_hash, plan, auto_renew, notif_prefs, created_at, last_seen)
+         VALUES (?, ?, 'free', 1, ?, ?, ?) RETURNING id`,
+        email,
+        passwordHash,
+        JSON.stringify({ matches: true, messages: true, likes: true, newsletter: false }),
+        createdAt,
+        createdAt,
+      );
+      const id = inserted.lastInsertRowid;
+      await tx.run(
+        `INSERT INTO profiles (
+          user_id, first_name, gender, seeking, birthdate, country, city, origin_country,
+          headline, bio, profession, education, height_cm, languages, interests, religion,
+          children, smoking, drinking, relationship_goal, avatar, photos, verified, online,
+          last_active, pref_age_min, pref_age_max, pref_countries, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 1, ?, ?, ?, ?, ?, ?)`,
+        id,
+        firstName,
+        gender,
+        seeking,
+        birthdate,
+        country,
+        city,
+        originCountry,
+        clean(b.headline, 120),
+        clean(b.bio, 1500),
+        clean(b.profession, 80),
+        clean(b.education, 80),
+        Math.min(220, Math.max(130, Number(b.heightCm) || 170)),
+        JSON.stringify(languages),
+        JSON.stringify(interests),
+        clean(b.religion, 60),
+        clean(b.children, 60),
+        clean(b.smoking, 60),
+        clean(b.drinking, 60),
+        goal,
+        avatar,
+        JSON.stringify([avatar]),
+        createdAt,
+        prefAgeMin,
+        prefAgeMax,
+        JSON.stringify(prefCountries),
+        createdAt,
+        createdAt,
+      );
+      return id;
+    });
+  } catch (err) {
+    if (err.code === '23505' || String(err.message).includes('duplicate key')) {
+      return res.status(409).json({ error: 'Un compte existe déjà avec cette adresse.' });
+    }
+    throw err;
+  }
+
+  await notify(userId, 'system', 'Bienvenue sur Sankofa', 'Votre profil est prêt. Complétez-le et commencez à découvrir des profils qui vous ressemblent.', '/decouvrir');
+  const token = createToken(userId);
+  return res.status(201).json({ token, ...(await mePayload(userId)) });
+}));
+
+const loginAttempts = new Map();
+app.post('/api/auth/login', h(async (req, res) => {
+  const email = clean(req.body?.email, 160).toLowerCase();
+  const password = typeof req.body?.password === 'string' ? req.body.password : '';
+  if (!isEmail(email) || !password) return res.status(400).json({ error: 'E-mail ou mot de passe manquant.' });
+
+  const key = `${req.ip}:${email}`;
+  const now = Date.now();
+  const attempts = (loginAttempts.get(key) || []).filter((t) => now - t < 10 * 60 * 1000);
+  if (attempts.length >= 15) return res.status(429).json({ error: 'Trop de tentatives. Réessayez dans quelques minutes.' });
+
+  const user = await getUserByEmail(email);
+  if (!user || !verifyPassword(password, user.password_hash)) {
+    attempts.push(now);
+    loginAttempts.set(key, attempts);
+    return res.status(401).json({ error: 'E-mail ou mot de passe incorrect.' });
+  }
+  if (user.suspended_at) {
+    return res.status(403).json({ error: 'Votre compte est suspendu. Contactez le support Sankofa.' });
+  }
+  loginAttempts.delete(key);
+  await db.prepare('UPDATE users SET last_seen = ? WHERE id = ?').run(isoNow(), user.id);
+  await db.prepare('UPDATE profiles SET online = 1, last_active = ? WHERE user_id = ?').run(isoNow(), user.id);
+  const token = createToken(user.id);
+  res.json({ token, ...(await mePayload(user.id)) });
+}));
+
+app.get('/api/auth/me', authRequired, h(async (req, res) => {
+  const payload = await mePayload(req.userId);
+  if (!payload) return res.status(401).json({ error: 'Session invalide.' });
+  res.json(payload);
+}));
+
+app.get('/api/profiles', authRequired, h(async (req, res) => {
+  const viewerId = req.userId;
+  const viewerRow = await getProfileRow(viewerId);
+  const viewer = mapProfile(viewerRow);
+  const viewerUser = await normalizePlan(await getUserById(viewerId));
+  const {
+    q = '',
+    gender = '',
+    ageMin,
+    ageMax,
+    country = '',
+    online,
+    verified,
+    interests = '',
+    goal = '',
+    sort = 'compat',
+    page = '1',
+    limit = '12',
+    hideLiked = '0',
+  } = req.query;
+
+  const blocked = new Set(
+    (await db.prepare(
+      `SELECT blocked_id AS id FROM blocks WHERE blocker_id = ?
+       UNION SELECT blocker_id AS id FROM blocks WHERE blocked_id = ?`,
+    ).all(viewerId, viewerId)).map((r) => r.id),
+  );
+  const passed = new Set((await db.prepare('SELECT to_user FROM passes WHERE from_user = ?').all(viewerId)).map((r) => r.to_user));
+  const liked = new Map(
+    (await db.prepare('SELECT to_user, kind FROM likes WHERE from_user = ?').all(viewerId)).map((r) => [r.to_user, r.kind]),
+  );
+  const matched = new Set((await dbMatches(viewerId)).map((m) => m.otherId));
+  const rows = await db
+    .prepare(
+      `SELECT p.*, u.plan, u.plan_expires, u.auto_renew, u.incognito, u.notif_prefs, u.email, u.created_at AS user_created_at
+       FROM profiles p JOIN users u ON u.id = p.user_id
+       WHERE p.user_id != ?`,
+    )
+    .all(viewerId);
+
+  const search = String(q).trim().toLowerCase();
+  const searchNorm = search.normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+  const wantGender =
+    gender === 'Tout le monde' || gender === 'toutes' || gender === ''
+      ? viewer.seeking === 'Femmes'
+        ? 'Femme'
+        : viewer.seeking === 'Hommes'
+          ? 'Homme'
+          : null
+      : gender;
+  const minAge = Number(ageMin) || viewer.prefAgeMin || 18;
+  const maxAge = Number(ageMax) || viewer.prefAgeMax || 99;
+  const countryList = String(country).split(',').map((s) => s.trim()).filter(Boolean);
+  const interestList = String(interests).split(',').map((s) => s.trim()).filter(Boolean);
+  const interestValidated = interestList.filter((i) => INTERESTS.includes(i));
+  const hideAlready = asBool(hideLiked);
+  const perPage = Math.min(48, Math.max(1, Number(limit) || 12));
+  const currentPage = Math.max(1, Number(page) || 1);
+
+  let results = rows
+    .filter((row) => {
+      const profile = mapProfile(row);
+      if (!profile) return false;
+      if (blocked.has(profile.id) || passed.has(profile.id)) return false;
+      if (row.incognito && profile.id !== viewerId) return false;
+      if (wantGender && profile.gender !== wantGender) return false;
+      if (profile.age < minAge || profile.age > maxAge) return false;
+      if (countryList.length && !countryList.includes(profile.country)) return false;
+      if (asBool(online) && !profile.online) return false;
+      if (asBool(verified) && !profile.verified) return false;
+      if (goal && profile.relationshipGoal !== goal) return false;
+      if (interestValidated.length && !interestValidated.every((i) => profile.interests.includes(i))) return false;
+      if (hideAlready && (liked.has(profile.id) || matched.has(profile.id))) return false;
+      if (search) {
+        const haystack = `${profile.firstName} ${profile.city} ${profile.country} ${profile.profession} ${profile.headline}`
+          .normalize('NFD')
+          .replace(/[\u0300-\u036f]/g, '')
+          .toLowerCase();
+        if (!haystack.includes(searchNorm)) return false;
+      }
+      return true;
+    })
+    .map((row) => {
+      const profile = mapProfile(row);
+      const score = compatibility(viewer, profile);
+      return {
+        ...profile,
+        compatibility: score,
+        sharedInterests: viewer.interests.filter((i) => profile.interests.includes(i)),
+        likedByMe: liked.get(profile.id) || null,
+        matched: matched.has(profile.id),
+      };
+    });
+
+  if (sort === 'recent') {
+    results.sort((a, b) => (b.id > a.id ? 1 : -1));
+  } else if (sort === 'active') {
+    results.sort((a, b) => Number(b.online) - Number(a.online) || b.compatibility - a.compatibility);
+  } else if (sort === 'age') {
+    results.sort((a, b) => a.age - b.age);
+  } else {
+    results.sort((a, b) => b.compatibility - a.compatibility);
+  }
+
+  const total = results.length;
+  const start = (currentPage - 1) * perPage;
+  res.json({
+    profiles: results.slice(start, start + perPage),
+    total,
+    page: currentPage,
+    pages: Math.ceil(total / perPage),
+    likesRemaining: await likesRemaining(viewerUser, DAILY_LIKE_LIMIT),
+    dailyLikeLimit: DAILY_LIKE_LIMIT,
+  });
+}));
+
+app.get('/api/profiles/:id', authRequired, h(async (req, res) => {
+  const id = Number(req.params.id);
+  const row = await getProfileRow(id);
+  if (!row) return res.status(404).json({ error: 'Profil introuvable.' });
+  if (await areBlocked(req.userId, id)) return res.status(404).json({ error: 'Profil introuvable.' });
+  res.json({ profile: await profileWithMeta(row, req.userId) });
+}));
+
+app.post('/api/profiles/:id/like', authRequired, h(async (req, res) => {
+  const targetId = Number(req.params.id);
+  const kind = req.body?.kind === 'super' ? 'super' : 'like';
+  const me = await normalizePlan(await getUserById(req.userId));
+  const target = await getUserById(targetId);
+  if (!target || targetId === req.userId) return res.status(404).json({ error: 'Profil introuvable.' });
+  if (await areBlocked(req.userId, targetId)) return res.status(404).json({ error: 'Profil introuvable.' });
+  if (kind === 'super' && me.plan === 'free') {
+    return res.status(403).json({ error: 'Les coups de cœur sont réservés aux membres Gold et Platinum.', code: 'PREMIUM_REQUIRED' });
+  }
+  const existing = await db.prepare('SELECT * FROM likes WHERE from_user = ? AND to_user = ?').get(req.userId, targetId);
+  if (!existing && me.plan === 'free') {
+    const remaining = await likesRemaining(me, DAILY_LIKE_LIMIT);
+    if (remaining <= 0) {
+      return res.status(429).json({
+        error: 'Vous avez utilisé tous vos likes gratuits pour aujourd’hui.',
+        code: 'LIKE_LIMIT',
+      });
+    }
+  }
+  await db.prepare('DELETE FROM passes WHERE from_user = ? AND to_user = ?').run(req.userId, targetId);
+  if (existing) {
+    await db.prepare('UPDATE likes SET kind = ? WHERE from_user = ? AND to_user = ?').run(kind, req.userId, targetId);
+  } else {
+    await db.prepare('INSERT INTO likes (from_user, to_user, kind, created_at) VALUES (?, ?, ?, ?)').run(
+      req.userId,
+      targetId,
+      kind,
+      isoNow(),
+    );
+  }
+
+  const reciprocal = await db
+    .prepare('SELECT * FROM likes WHERE from_user = ? AND to_user = ?')
+    .get(targetId, req.userId);
+  let matchedNow = false;
+  let conversationId = null;
+
+  if (reciprocal) {
+    const [a, b] = req.userId < targetId ? [req.userId, targetId] : [targetId, req.userId];
+    const match = await db.prepare('SELECT * FROM matches WHERE user_a = ? AND user_b = ?').get(a, b);
+    if (!match) {
+      await db.prepare('INSERT INTO matches (user_a, user_b, created_at) VALUES (?, ?, ?)').run(a, b, isoNow());
+      matchedNow = true;
+      const meProfile = await getProfileRow(req.userId);
+      const targetProfile = await getProfileRow(targetId);
+      await notify(req.userId, 'match', `Nouveau match avec ${targetProfile.first_name}`, 'Vous vous êtes plu mutuellement. Lancez la conversation.', '/matchs');
+      await notify(targetId, 'match', `Nouveau match avec ${meProfile.first_name}`, 'Vous vous êtes plu mutuellement. Lancez la conversation.', '/matchs');
+    }
+    const conv = await findConversation(req.userId, targetId);
+    if (!conv) {
+      const result = await db
+        .prepare('INSERT INTO conversations (user_a, user_b, created_at, last_message_at) VALUES (?, ?, ?, NULL) RETURNING id')
+        .run(a, b, isoNow());
+      conversationId = result.lastInsertRowid;
+    } else {
+      conversationId = conv.id;
+    }
+  } else if (await wantsNotifications(targetId, 'likes')) {
+    const meProfile = await getProfileRow(req.userId);
+    await notify(
+      targetId,
+      kind === 'super' ? 'superlike' : 'like',
+      kind === 'super' ? `${meProfile.first_name} vous a envoyé un coup de cœur` : `${meProfile.first_name} s'intéresse à votre profil`,
+      'Découvrez qui pourrait vous plaire.',
+      '/matchs?tab=recus',
+    );
+  }
+
+  res.json({
+    ok: true,
+    matched: !!(await findMatch(req.userId, targetId)),
+    matchedNow,
+    conversationId,
+    likesRemaining: await likesRemaining(me, DAILY_LIKE_LIMIT),
+  });
+}));
+
+app.post('/api/profiles/:id/pass', authRequired, h(async (req, res) => {
+  const targetId = Number(req.params.id);
+  if (!(await getUserById(targetId)) || targetId === req.userId) return res.status(404).json({ error: 'Profil introuvable.' });
+  await db.prepare(
+    'INSERT INTO passes (from_user, to_user, created_at) VALUES (?, ?, ?) ON CONFLICT (from_user, to_user) DO UPDATE SET created_at = EXCLUDED.created_at',
+  ).run(req.userId, targetId, isoNow());
+  await db.prepare('DELETE FROM likes WHERE from_user = ? AND to_user = ?').run(req.userId, targetId);
+  res.json({ ok: true });
+}));
+
+app.get('/api/likes/received', authRequired, h(async (req, res) => {
+  const me = await normalizePlan(await getUserById(req.userId));
+  const viewerProfile = mapProfile(await getProfileRow(req.userId));
+  const rows = await likesYouRows(req.userId);
+  const items = [];
+  for (const like of rows) {
+    const row = await getProfileRow(like.from_user);
+    if (!row) continue;
+    const profile = mapProfile(row);
+    if (me.plan === 'free') {
+      items.push({
+        id: profile.id,
+        firstName: profile.firstName,
+        age: profile.age,
+        city: profile.city,
+        country: profile.country,
+        avatar: profile.avatar,
+        verified: profile.verified,
+        online: profile.online,
+        kind: like.kind,
+        likedAt: like.created_at,
+        locked: true,
+      });
+    } else {
+      items.push({
+        ...profile,
+        likedAt: like.created_at,
+        kind: like.kind,
+        compatibility: compatibility(viewerProfile, profile),
+        locked: false,
+      });
+    }
+  }
+  res.json({ items, count: items.length, locked: me.plan === 'free' });
+}));
+
+app.get('/api/likes/sent', authRequired, h(async (req, res) => {
+  const rows = await db
+    .prepare('SELECT * FROM likes WHERE from_user = ? ORDER BY created_at DESC')
+    .all(req.userId);
+  const viewerProfile = mapProfile(await getProfileRow(req.userId));
+  const items = [];
+  for (const like of rows) {
+    const row = await getProfileRow(like.to_user);
+    if (!row || (await areBlocked(req.userId, like.to_user))) continue;
+    const profile = mapProfile(row);
+    const match = await findMatch(req.userId, like.to_user);
+    items.push({
+      ...profile,
+      likedAt: like.created_at,
+      kind: like.kind,
+      matched: !!match,
+      compatibility: compatibility(viewerProfile, profile),
+    });
+  }
+  res.json({ items, count: items.length });
+}));
+
+app.get('/api/matches', authRequired, h(async (req, res) => {
+  const rows = await dbMatches(req.userId);
+  const matches = [];
+  for (const { match, otherId } of rows) {
+    const row = await getProfileRow(otherId);
+    if (!row) continue;
+    const conv = await findConversation(req.userId, otherId);
+    const convPayload = conv ? await getConversationPayload(conv.id, req.userId) : null;
+    matches.push({
+      matchId: match.id,
+      matchedAt: match.created_at,
+      profile: await profileWithMeta(row, req.userId),
+      conversationId: conv?.id || null,
+      lastMessage: convPayload?.lastMessage || null,
+      unreadCount: convPayload?.unreadCount || 0,
+      lastActivity: convPayload?.lastMessage?.createdAt || match.created_at,
+    });
+  }
+  matches.sort((a, b) => new Date(b.lastActivity) - new Date(a.lastActivity));
+  res.json({ items: matches, count: matches.length });
+}));
+
+app.get('/api/conversations', authRequired, h(async (req, res) => {
+  const rows = await db
+    .prepare('SELECT * FROM conversations WHERE user_a = ? OR user_b = ? ORDER BY COALESCE(last_message_at, created_at) DESC')
+    .all(req.userId, req.userId);
+  const items = [];
+  for (const c of rows) {
+    const payload = await getConversationPayload(c.id, req.userId);
+    if (payload) items.push(payload);
+  }
+  res.json({ items });
+}));
+
+app.get('/api/conversations/:id', authRequired, h(async (req, res) => {
+  const payload = await getConversationPayload(Number(req.params.id), req.userId);
+  if (!payload) return res.status(404).json({ error: 'Conversation introuvable.' });
+  res.json(payload);
+}));
+
+app.post('/api/conversations', authRequired, h(async (req, res) => {
+  const targetId = Number(req.body?.userId);
+  const me = await normalizePlan(await getUserById(req.userId));
+  if (!(await getUserById(targetId)) || targetId === req.userId || (await areBlocked(req.userId, targetId))) {
+    return res.status(404).json({ error: 'Profil introuvable.' });
+  }
+  const match = await findMatch(req.userId, targetId);
+  if (!match && me.plan === 'free') {
+    return res.status(403).json({
+      error: 'La messagerie est réservée à vos matchs. Passez Gold pour écrire à tous les profils.',
+      code: 'PREMIUM_REQUIRED',
+    });
+  }
+  let conv = await findConversation(req.userId, targetId);
+  if (!conv) {
+    const [a, b] = req.userId < targetId ? [req.userId, targetId] : [targetId, req.userId];
+    conv = await db
+      .prepare('INSERT INTO conversations (user_a, user_b, created_at, last_message_at) VALUES (?, ?, ?, NULL) RETURNING *')
+      .get(a, b, isoNow());
+  }
+  res.json({ conversationId: conv.id });
+}));
+
+app.get('/api/conversations/:id/messages', authRequired, h(async (req, res) => {
+  const convId = Number(req.params.id);
+  const conv = await conversationForUser(convId, req.userId);
+  if (!conv) return res.status(404).json({ error: 'Conversation introuvable.' });
+  const otherId = otherParticipant(conv, req.userId);
+  if (await areBlocked(req.userId, otherId)) return res.status(404).json({ error: 'Conversation introuvable.' });
+  const after = typeof req.query.after === 'string' ? req.query.after : null;
+  let rows;
+  if (after) {
+    rows = await db
+      .prepare('SELECT * FROM messages WHERE conversation_id = ? AND created_at > ? ORDER BY created_at ASC LIMIT 200')
+      .all(convId, after);
+  } else {
+    rows = (await db
+      .prepare('SELECT * FROM messages WHERE conversation_id = ? ORDER BY created_at ASC LIMIT 500')
+      .all(convId))
+      .slice(-200);
+  }
+  const other = await getProfileRow(otherId);
+  const match = await findMatch(req.userId, otherId);
+  const me = await normalizePlan(await getUserById(req.userId));
+  res.json({
+    messages: rows.map((m) => serializeMessage(m, req.userId)),
+    other: other ? await profileWithMeta(other, req.userId) : null,
+    matched: !!match,
+    canMessage: !!match || me.plan !== 'free',
+    meet: await meetView(await meetForConversation(convId), req.userId),
+  });
+}));
+
+app.post('/api/conversations/:id/messages', authRequired, h(async (req, res) => {
+  const convId = Number(req.params.id);
+  const conv = await conversationForUser(convId, req.userId);
+  if (!conv) return res.status(404).json({ error: 'Conversation introuvable.' });
+  const otherId = otherParticipant(conv, req.userId);
+  if (await areBlocked(req.userId, otherId)) return res.status(403).json({ error: 'Cette conversation n’est plus disponible.' });
+  const me = await normalizePlan(await getUserById(req.userId));
+  const match = await findMatch(req.userId, otherId);
+  if (!match && me.plan === 'free') {
+    return res.status(403).json({
+      error: 'Écrivez librement avec Gold ou Platinum.',
+      code: 'PREMIUM_REQUIRED',
+    });
+  }
+  const body = clean(req.body?.body, 2000);
+  if (!body) return res.status(400).json({ error: 'Votre message est vide.' });
+  const createdAt = isoNow();
+  const messageRow = await db
+    .prepare('INSERT INTO messages (conversation_id, sender_id, body, created_at, read_at) VALUES (?, ?, ?, ?, NULL) RETURNING *')
+    .get(convId, req.userId, body, createdAt);
+  await db.prepare('UPDATE conversations SET last_message_at = ? WHERE id = ?').run(createdAt, convId);
+
+  if (await wantsNotifications(otherId, 'messages')) {
+    const sender = await getProfileRow(req.userId);
+    await notify(otherId, 'message', `Nouveau message de ${sender.first_name}`, `« ${body.slice(0, 90)}${body.length > 90 ? '…' : ''} »`, `/messages/${convId}`);
+  }
+
+  res.status(201).json({ message: serializeMessage(messageRow, req.userId) });
+
+  const otherUser = await getUserById(otherId);
+  if (otherUser?.email?.endsWith('@sankofa.demo')) {
+    const delay = 4500 + Math.floor(Math.random() * 4000);
+    setTimeout(async () => {
+      try {
+        const still = await db.prepare('SELECT * FROM conversations WHERE id = ?').get(convId);
+        if (!still) return;
+        const last = await db
+          .prepare('SELECT * FROM messages WHERE conversation_id = ? ORDER BY id DESC LIMIT 1')
+          .get(convId);
+        if (!last || last.sender_id !== req.userId) return;
+        const otherProfile = await getProfileRow(otherId);
+        const senderProfile = await getProfileRow(req.userId);
+        if (!otherProfile) return;
+        const count = (await db.prepare('SELECT COUNT(*) AS n FROM messages WHERE conversation_id = ?').get(convId)).n;
+        const replies = autoReplyPool(otherProfile.city, senderProfile.first_name);
+        const reply = replies[count % replies.length];
+        const repliedAt = isoNow();
+        await db.prepare('UPDATE messages SET read_at = COALESCE(read_at, ?) WHERE conversation_id = ? AND sender_id = ?').run(repliedAt, convId, req.userId);
+        await db.prepare('INSERT INTO messages (conversation_id, sender_id, body, created_at, read_at) VALUES (?, ?, ?, ?, NULL)').run(
+          convId,
+          otherId,
+          reply,
+          repliedAt,
+        );
+        await db.prepare('UPDATE conversations SET last_message_at = ? WHERE id = ?').run(repliedAt, convId);
+        if (await wantsNotifications(req.userId, 'messages')) {
+          await notify(req.userId, 'message', `Nouveau message de ${otherProfile.first_name}`, `« ${reply} »`, `/messages/${convId}`);
+        }
+      } catch (err) {
+        console.error('[auto-reply]', err);
+      }
+    }, delay);
+  }
+}));
+
+app.post('/api/conversations/:id/read', authRequired, h(async (req, res) => {
+  const convId = Number(req.params.id);
+  const conv = await conversationForUser(convId, req.userId);
+  if (!conv) return res.status(404).json({ error: 'Conversation introuvable.' });
+  await db.prepare('UPDATE messages SET read_at = ? WHERE conversation_id = ? AND sender_id != ? AND read_at IS NULL').run(
+    isoNow(),
+    convId,
+    req.userId,
+  );
+  res.json({ ok: true });
+}));
+
+app.get('/api/notifications', authRequired, h(async (req, res) => {
+  const rows = await db
+    .prepare('SELECT * FROM notifications WHERE user_id = ? ORDER BY created_at DESC LIMIT 50')
+    .all(req.userId);
+  const unread = rows.filter((r) => !r.read_at).length;
+  res.json({
+    items: rows.map((r) => ({
+      id: r.id,
+      type: r.type,
+      title: r.title,
+      body: r.body,
+      link: r.link,
+      read: !!r.read_at,
+      createdAt: r.created_at,
+    })),
+    unread,
+  });
+}));
+
+app.post('/api/notifications/read', authRequired, h(async (req, res) => {
+  const id = Number(req.body?.id);
+  if (id) {
+    await db.prepare('UPDATE notifications SET read_at = ? WHERE id = ? AND user_id = ?').run(isoNow(), id, req.userId);
+  } else {
+    await db.prepare('UPDATE notifications SET read_at = ? WHERE user_id = ? AND read_at IS NULL').run(isoNow(), req.userId);
+  }
+  res.json({ ok: true });
+}));
+
+app.get('/api/billing', authRequired, h(async (req, res) => {
+  const me = await normalizePlan(await getUserById(req.userId));
+  const history = (await db
+    .prepare('SELECT * FROM billing WHERE user_id = ? ORDER BY created_at DESC')
+    .all(req.userId))
+    .map((b) => ({
+      id: b.id,
+      plan: b.plan,
+      months: b.months,
+      amount: b.amount,
+      currency: b.currency,
+      status: b.status,
+      createdAt: b.created_at,
+    }));
+  res.json({ plans: PLANS, current: { ...planInfo(me), plan: me.plan }, history });
+}));
+
+app.post('/api/billing/checkout', authRequired, h(async (req, res) => {
+  const plan = req.body?.plan;
+  if (!['gold', 'platinum'].includes(plan)) {
+    return res.status(400).json({ error: 'Offre invalide.' });
+  }
+  const months = 1;
+  const price = PLANS[plan].prices[months];
+  const user = await getUserById(req.userId);
+  const base = user.plan_expires && new Date(user.plan_expires).getTime() > Date.now() ? new Date(user.plan_expires) : new Date();
+  const expires = new Date(base);
+  expires.setMonth(expires.getMonth() + months);
+  await db.prepare('UPDATE users SET plan = ?, plan_months = ?, plan_expires = ?, auto_renew = 1 WHERE id = ?').run(
+    plan,
+    months,
+    expires.toISOString(),
+    req.userId,
+  );
+  await db.prepare('INSERT INTO billing (user_id, plan, months, amount, currency, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)').run(
+    req.userId,
+    plan,
+    months,
+    price.total,
+    'USD',
+    'paid',
+    isoNow(),
+  );
+  await notify(
+    req.userId,
+    'system',
+    `Abonnement ${PLANS[plan].name} activé`,
+    `Paiement simulé de ${price.total.toLocaleString('fr-FR')} $ accepté. Le débit automatique mensuel est activé ; vous pouvez le désactiver à tout moment.`,
+    '/parametres?tab=abonnement',
+  );
+  res.json({ ok: true, ...(await mePayload(req.userId)) });
+}));
+
+app.post('/api/billing/auto-renew', authRequired, h(async (req, res) => {
+  await db.prepare('UPDATE users SET auto_renew = ? WHERE id = ?').run(asBool(req.body?.autoRenew) ? 1 : 0, req.userId);
+  res.json({ ok: true, autoRenew: asBool(req.body?.autoRenew) });
+}));
+
+app.post('/api/billing/downgrade', authRequired, h(async (req, res) => {
+  await db.prepare("UPDATE users SET plan = 'free', plan_months = NULL, plan_expires = NULL, auto_renew = 0 WHERE id = ?").run(req.userId);
+  res.json({ ok: true, ...(await mePayload(req.userId)) });
+}));
+
+app.post('/api/conversations/:id/meet', authRequired, h(async (req, res) => {
+  const convId = Number(req.params.id);
+  const conv = await conversationForUser(convId, req.userId);
+  if (!conv) return res.status(404).json({ error: 'Conversation introuvable.' });
+  const otherId = otherParticipant(conv, req.userId);
+  if (await areBlocked(req.userId, otherId)) return res.status(403).json({ error: 'Cette conversation n’est plus disponible.' });
+  if (!(await findMatch(req.userId, otherId))) {
+    return res.status(403).json({
+      error: 'Seuls les membres qui ont matché peuvent organiser une rencontre financée.',
+      code: 'MATCH_REQUIRED',
+    });
+  }
+  const existing = await meetForConversation(convId);
+  if (existing && existing.status === 'proposed') {
+    return res.status(409).json({ error: 'Une demande de rencontre est déjà en attente de réponse.' });
+  }
+  if (existing && existing.status === 'funded') {
+    return res.status(409).json({ error: 'Cette rencontre a déjà été financée.' });
+  }
+  if (existing && existing.status === 'accepted') {
+    return res.status(409).json({ error: 'Votre rencontre est déjà confirmée et participe au tirage Sankofa.' });
+  }
+  const createdAt = isoNow();
+  let meetId;
+  if (existing) {
+    await db.prepare(
+      `UPDATE meets SET proposed_by = ?, status = 'proposed', created_at = ?, decided_at = NULL,
+       funded_at = NULL, admin_status = 'pending', admin_note = '', admin_updated_at = NULL WHERE id = ?`,
+    ).run(req.userId, createdAt, existing.id);
+    meetId = existing.id;
+  } else {
+    const [a, b] = req.userId < otherId ? [req.userId, otherId] : [otherId, req.userId];
+    const inserted = await db
+      .prepare(
+        `INSERT INTO meets (conversation_id, user_a, user_b, proposed_by, status, created_at)
+         VALUES (?, ?, ?, ?, 'proposed', ?) RETURNING id`,
+      )
+      .run(convId, a, b, req.userId, createdAt);
+    meetId = inserted.lastInsertRowid;
+  }
+  const proposer = await getProfileRow(req.userId);
+  if (await wantsNotifications(otherId, 'matches')) {
+    await notify(
+      otherId,
+      'meet',
+      `${proposer.first_name} souhaite vous rencontrer`,
+      'Confirmez la rencontre et votre couple entrera dans le tirage Sankofa : voyage, hôtel, dîner aux chandelles et sécurité entièrement financés.',
+      `/messages/${convId}`,
+    );
+  }
+  res.status(201).json({ ok: true, meet: await meetView(await db.prepare('SELECT * FROM meets WHERE id = ?').get(meetId), req.userId) });
+}));
+
+app.post('/api/meets/:id/accept', authRequired, h(async (req, res) => {
+  const meet = await db.prepare('SELECT * FROM meets WHERE id = ?').get(Number(req.params.id));
+  if (!meet) return res.status(404).json({ error: 'Demande de rencontre introuvable.' });
+  if (meet.user_a !== req.userId && meet.user_b !== req.userId) {
+    return res.status(404).json({ error: 'Demande de rencontre introuvable.' });
+  }
+  if (meet.status !== 'proposed') {
+    return res.status(409).json({ error: 'Cette demande n’est plus en attente.' });
+  }
+  if (meet.proposed_by === req.userId) {
+    return res.status(400).json({ error: 'C’est à votre partenaire de confirmer cette rencontre.' });
+  }
+  const decidedAt = isoNow();
+  const result = await db
+    .prepare("UPDATE meets SET status = 'accepted', decided_at = ? WHERE id = ? AND status = 'proposed'")
+    .run(decidedAt, meet.id);
+  if (!result.changes) return res.status(409).json({ error: 'Cette demande n’est plus en attente.' });
+
+  for (const participant of [meet.user_a, meet.user_b]) {
+    await notify(
+      participant,
+      'meet',
+      'Votre rencontre entre dans le tirage Sankofa',
+      'Vous êtes tous les deux d’accord. Sankofa sélectionne au hasard plusieurs couples et prend en charge le voyage, l’hôtel, le dîner aux chandelles et la sécurité. Vous serez prévenus dès la sélection.',
+      `/messages/${meet.conversation_id}`,
+    );
+  }
+  await db.prepare('UPDATE conversations SET last_message_at = ? WHERE id = ?').run(decidedAt, meet.conversation_id);
+  res.json({
+    ok: true,
+    meet: await meetView(await db.prepare('SELECT * FROM meets WHERE id = ?').get(meet.id), req.userId),
+  });
+}));
+
+app.post('/api/meets/:id/decline', authRequired, h(async (req, res) => {
+  const meet = await db.prepare('SELECT * FROM meets WHERE id = ?').get(Number(req.params.id));
+  if (!meet) return res.status(404).json({ error: 'Demande de rencontre introuvable.' });
+  if (meet.user_a !== req.userId && meet.user_b !== req.userId) {
+    return res.status(404).json({ error: 'Demande de rencontre introuvable.' });
+  }
+  if (meet.status !== 'proposed') {
+    return res.status(409).json({ error: 'Cette demande n’est plus en attente.' });
+  }
+  const decidedAt = isoNow();
+  await db.prepare("UPDATE meets SET status = 'declined', decided_at = ? WHERE id = ?").run(decidedAt, meet.id);
+  const otherId = meet.user_a === req.userId ? meet.user_b : meet.user_a;
+  const me = await getProfileRow(req.userId);
+  await notify(
+    otherId,
+    'meet',
+    'Demande de rencontre déclinée',
+    `${me.first_name} ne souhaite pas donner suite pour le moment.`,
+    `/messages/${meet.conversation_id}`,
+  );
+  res.json({ ok: true, meet: await meetView(await db.prepare('SELECT * FROM meets WHERE id = ?').get(meet.id), req.userId) });
+}));
+
+app.put('/api/me/profile', authRequired, h(async (req, res) => {
+  const b = req.body || {};
+  const row = await getProfileRow(req.userId);
+  if (!row) return res.status(404).json({ error: 'Profil introuvable.' });
+  const sets = [];
+  const values = [];
+  const strFields = {
+    firstName: ['first_name', 2, 40],
+    headline: ['headline', 0, 120],
+    bio: ['bio', 0, 1500],
+    city: ['city', 2, 60],
+    profession: ['profession', 0, 80],
+    education: ['education', 0, 80],
+    originCountry: ['origin_country', 0, 80],
+    religion: ['religion', 0, 60],
+    children: ['children', 0, 60],
+    smoking: ['smoking', 0, 60],
+    drinking: ['drinking', 0, 60],
+    relationshipGoal: ['relationship_goal', 0, 80],
+  };
+  for (const [key, [column, min, max]] of Object.entries(strFields)) {
+    if (typeof b[key] === 'string') {
+      const value = b[key].trim().slice(0, max);
+      if (value.length < min) return res.status(400).json({ error: `Le champ ${key} est invalide.` });
+      sets.push(`${column} = ?`);
+      values.push(value);
+    }
+  }
+  if (COUNTRIES.includes(b.country)) {
+    sets.push('country = ?');
+    values.push(b.country);
+  }
+  if (GENDERS.includes(b.gender)) {
+    sets.push('gender = ?');
+    values.push(b.gender);
+  }
+  if (SEEKING.includes(b.seeking)) {
+    sets.push('seeking = ?');
+    values.push(b.seeking);
+  }
+  if (Array.isArray(b.interests)) {
+    sets.push('interests = ?');
+    values.push(JSON.stringify(b.interests.filter((i) => INTERESTS.includes(i)).slice(0, 10)));
+  }
+  if (Array.isArray(b.languages)) {
+    sets.push('languages = ?');
+    values.push(JSON.stringify(b.languages.filter((l) => LANGUAGES.includes(l)).slice(0, 6)));
+  }
+  if (b.heightCm != null) {
+    const height = Number(b.heightCm);
+    if (!Number.isFinite(height) || height < 130 || height > 220) {
+      return res.status(400).json({ error: 'Taille invalide.' });
+    }
+    sets.push('height_cm = ?');
+    values.push(Math.round(height));
+  }
+  if (b.prefAgeMin != null || b.prefAgeMax != null) {
+    const min = Math.min(80, Math.max(18, Number(b.prefAgeMin ?? row.pref_age_min) || 22));
+    const max = Math.min(99, Math.max(min + 1, Number(b.prefAgeMax ?? row.pref_age_max) || 45));
+    sets.push('pref_age_min = ?', 'pref_age_max = ?');
+    values.push(min, max);
+  }
+  if (Array.isArray(b.prefCountries)) {
+    sets.push('pref_countries = ?');
+    values.push(JSON.stringify(b.prefCountries.filter((c) => COUNTRIES.includes(c)).slice(0, 12)));
+  }
+  if (!sets.length) return res.status(400).json({ error: 'Aucune modification fournie.' });
+  sets.push('updated_at = ?');
+  values.push(isoNow(), req.userId);
+  await db.prepare(`UPDATE profiles SET ${sets.join(', ')} WHERE user_id = ?`).run(...values);
+  res.json(await mePayload(req.userId));
+}));
+
+app.post('/api/me/avatar', authRequired, h(async (req, res) => {
+  const row = await getProfileRow(req.userId);
+  const avatar = allowedAvatar(req.body?.avatar, row?.gender || 'Femme');
+  const photos = parseJSON(row.photos, []);
+  const nextPhotos = photos.includes(avatar) ? photos : [avatar, ...photos].slice(0, 6);
+  await db.prepare('UPDATE profiles SET avatar = ?, photos = ?, updated_at = ? WHERE user_id = ?').run(
+    avatar,
+    JSON.stringify(nextPhotos),
+    isoNow(),
+    req.userId,
+  );
+  res.json({ avatar, photos: nextPhotos });
+}));
+
+app.post('/api/me/photos', authRequired, h(async (req, res) => {
+  const dataUrl = req.body?.dataUrl;
+  const match = /^data:image\/(png|jpeg|jpg|webp);base64,([A-Za-z0-9+/=\s]+)$/.exec(String(dataUrl || ''));
+  if (!match) return res.status(400).json({ error: 'Format d’image non pris en charge (PNG, JPEG ou WebP).' });
+  const ext = match[1] === 'jpeg' ? 'jpg' : match[1];
+  const buffer = Buffer.from(match[2], 'base64');
+  if (buffer.length > 6 * 1024 * 1024) return res.status(413).json({ error: 'L’image dépasse 6 Mo.' });
+  const filename = `u${req.userId}-${Date.now()}-${crypto.randomBytes(4).toString('hex')}.${ext}`;
+  fs.writeFileSync(path.join(UPLOAD_DIR, filename), buffer);
+  const url = `/uploads/${filename}`;
+  const row = await getProfileRow(req.userId);
+  const photos = parseJSON(row.photos, []);
+  if (photos.length >= 6) {
+    fs.unlinkSync(path.join(UPLOAD_DIR, filename));
+    return res.status(400).json({ error: 'Vous avez atteint la limite de 6 photos.' });
+  }
+  const nextPhotos = [...photos, url];
+  const avatar = row.avatar && !photos.length ? url : row.avatar || url;
+  await db.prepare('UPDATE profiles SET photos = ?, avatar = ?, updated_at = ? WHERE user_id = ?').run(
+    JSON.stringify(nextPhotos),
+    avatar,
+    isoNow(),
+    req.userId,
+  );
+  res.json({ photos: nextPhotos, avatar });
+}));
+
+app.delete('/api/me/photos', authRequired, h(async (req, res) => {
+  const url = typeof req.body?.url === 'string' ? req.body.url : '';
+  const row = await getProfileRow(req.userId);
+  const photos = parseJSON(row.photos, []);
+  if (!photos.includes(url)) return res.status(404).json({ error: 'Photo introuvable.' });
+  const nextPhotos = photos.filter((p) => p !== url);
+  let avatar = row.avatar;
+  if (avatar === url) {
+    const letter = row.gender === 'Homme' ? 'h' : row.gender === 'Non-binaire' ? 'n' : 'f';
+    avatar = nextPhotos[0] || `/avatars/default-${letter}-1.svg`;
+  }
+  if (url.startsWith('/uploads/')) {
+    const filename = path.basename(url);
+    try {
+      fs.unlinkSync(path.join(UPLOAD_DIR, filename));
+    } catch {
+      // file already gone
+    }
+  }
+  await db.prepare('UPDATE profiles SET photos = ?, avatar = ?, updated_at = ? WHERE user_id = ?').run(
+    JSON.stringify(nextPhotos),
+    avatar,
+    isoNow(),
+    req.userId,
+  );
+  res.json({ photos: nextPhotos, avatar });
+}));
+
+app.put('/api/me/password', authRequired, h(async (req, res) => {
+  const current = typeof req.body?.currentPassword === 'string' ? req.body.currentPassword : '';
+  const next = typeof req.body?.newPassword === 'string' ? req.body.newPassword : '';
+  if (!verifyPassword(current, req.user.password_hash)) {
+    return res.status(400).json({ error: 'Mot de passe actuel incorrect.' });
+  }
+  if (next.length < 8 || next.length > 72) {
+    return res.status(400).json({ error: 'Le nouveau mot de passe doit contenir entre 8 et 72 caractères.' });
+  }
+  await db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(hashPassword(next), req.userId);
+  res.json({ ok: true });
+}));
+
+app.put('/api/me/privacy', authRequired, h(async (req, res) => {
+  await db.prepare('UPDATE users SET incognito = ? WHERE id = ?').run(asBool(req.body?.incognito) ? 1 : 0, req.userId);
+  res.json({ ok: true, incognito: asBool(req.body?.incognito) });
+}));
+
+app.put('/api/me/notifications', authRequired, h(async (req, res) => {
+  const current = parseJSON(req.user.notif_prefs, {});
+  const next = {
+    ...current,
+    ...(typeof req.body?.matches === 'boolean' ? { matches: req.body.matches } : {}),
+    ...(typeof req.body?.messages === 'boolean' ? { messages: req.body.messages } : {}),
+    ...(typeof req.body?.likes === 'boolean' ? { likes: req.body.likes } : {}),
+    ...(typeof req.body?.newsletter === 'boolean' ? { newsletter: req.body.newsletter } : {}),
+  };
+  await db.prepare('UPDATE users SET notif_prefs = ? WHERE id = ?').run(JSON.stringify(next), req.userId);
+  res.json({ ok: true, notifPrefs: next });
+}));
+
+app.get('/api/me/blocks', authRequired, h(async (req, res) => {
+  const rows = await db.prepare('SELECT * FROM blocks WHERE blocker_id = ?').all(req.userId);
+  const items = [];
+  for (const b of rows) {
+    const row = await getProfileRow(b.blocked_id);
+    if (row) items.push({ ...mapProfile(row), blockedAt: b.created_at });
+  }
+  res.json({ items });
+}));
+
+app.post('/api/blocks/:id', authRequired, h(async (req, res) => {
+  const target = Number(req.params.id);
+  if (!(await getUserById(target)) || target === req.userId) return res.status(404).json({ error: 'Profil introuvable.' });
+  await transaction(async (tx) => {
+    await tx.run(
+      'INSERT INTO blocks (blocker_id, blocked_id, created_at) VALUES (?, ?, ?) ON CONFLICT (blocker_id, blocked_id) DO NOTHING',
+      req.userId,
+      target,
+      isoNow(),
+    );
+    await tx.run('DELETE FROM likes WHERE (from_user = ? AND to_user = ?) OR (from_user = ? AND to_user = ?)', req.userId, target, target, req.userId);
+    await tx.run('DELETE FROM matches WHERE (user_a = ? AND user_b = ?) OR (user_a = ? AND user_b = ?)', req.userId, target, target, req.userId);
+    await tx.run('DELETE FROM conversations WHERE (user_a = ? AND user_b = ?) OR (user_a = ? AND user_b = ?)', req.userId, target, target, req.userId);
+  });
+  res.json({ ok: true });
+}));
+
+app.delete('/api/blocks/:id', authRequired, h(async (req, res) => {
+  await db.prepare('DELETE FROM blocks WHERE blocker_id = ? AND blocked_id = ?').run(req.userId, Number(req.params.id));
+  res.json({ ok: true });
+}));
+
+app.post('/api/reports', authRequired, h(async (req, res) => {
+  const target = Number(req.body?.userId);
+  const reason = clean(req.body?.reason, 100);
+  const details = clean(req.body?.details, 1500);
+  if (!(await getUserById(target)) || target === req.userId) return res.status(404).json({ error: 'Profil introuvable.' });
+  if (!reason) return res.status(400).json({ error: 'Sélectionnez un motif.' });
+  await db.prepare('INSERT INTO reports (reporter_id, reported_id, reason, details, created_at) VALUES (?, ?, ?, ?, ?)').run(
+    req.userId,
+    target,
+    reason,
+    details,
+    isoNow(),
+  );
+  await notify(req.userId, 'system', 'Signalement transmis', 'Notre équipe de sécurité examine votre signalement. Merci de contribuer à une communauté sereine.', '/securite');
+  res.json({ ok: true });
+}));
+
+app.delete('/api/me', authRequired, h(async (req, res) => {
+  await db.prepare('DELETE FROM users WHERE id = ?').run(req.userId);
+  res.json({ ok: true });
+}));
+
+app.use('/api', (req, res) => res.status(404).json({ error: 'Route API introuvable.' }));
+
+const distDir = path.resolve(__dirname, '../dist');
+if (fs.existsSync(distDir)) {
+  app.use(express.static(distDir));
+  app.get('*', (req, res) => res.sendFile(path.join(distDir, 'index.html')));
+}
+
+app.use((err, req, res, next) => {
+  console.error('[express]', err);
+  if (res.headersSent) return next(err);
+  res.status(500).json({ error: 'Une erreur interne est survenue.' });
+});
+
+async function start() {
+  await initDb();
+  await ensureDefaultAdmin();
+  await seedIfEmpty();
+  app.listen(PORT, () => {
+    console.log(`[sankofa] API prête sur http://localhost:${PORT}`);
+  });
+}
+
+start().catch((err) => {
+  console.error('[sankofa] démarrage impossible', err);
+  process.exit(1);
+});
