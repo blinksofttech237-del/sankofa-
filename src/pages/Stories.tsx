@@ -1,45 +1,43 @@
 import { Link } from 'react-router-dom';
 import { ArrowRight, Heart, MapPin, Quote, Sparkles } from 'lucide-react';
 import { PublicLayout } from '../components/PublicLayout';
-import { Avatar } from '../components/Avatar';
-import { defaultAvatar } from '../lib/utils';
 
 const stories = [
   {
-    couple: 'Awa & Julien',
-    cities: 'Dakar ↔ Lyon',
+    couple: 'Camille & Mateo',
+    cities: 'Paris ↔ Mexico',
     since: 'Ensemble depuis 2024',
-    src: defaultAvatar('Femme', 4),
+    src: '/photos/stories/camille-mateo.jpg',
     quote:
-      'Nos premiers messages parlaient de cuisine et de foot. Au troisième, on a découvert qu’on avait grandi à deux rues d’écart sans jamais se croiser. Le hasard fait parfois très bien les choses.',
-    tags: ['Cuisine', 'Football', 'Famille'],
+      'Nos premiers messages parlaient de cuisine créole et de marchés mexicains. Au troisième, on avait déjà réservé un billet d’avion. Deux cultures, deux cuisines, et l’envie de n’en faire qu’une.',
+    tags: ['Cuisine', 'Voyages', 'Famille'],
   },
   {
-    couple: 'Chidi & Sarah',
-    cities: 'Lagos ↔ Londres',
+    couple: 'Mei & Luca',
+    cities: 'Shanghai ↔ Milan',
     since: 'Mariés en 2025',
-    src: defaultAvatar('Homme', 5),
+    src: '/photos/stories/mei-luca.jpg',
     quote:
-      'On cherchait tous les deux une relation sérieuse, sans jeux. Sankofa nous a épargné des mois de malentendus. Six mois après le premier appel, je demandais sa main.',
-    tags: ['Mariage', 'Gospel', 'Voyages'],
+      'On cherchait tous les deux une relation sérieuse, sans jeux. Sankofa nous a épargné des mois de malentendus. Six mois après le premier appel, je demandais sa main — en italien, avec un accent shanghaien.',
+    tags: ['Design', 'Thé', 'Art'],
   },
   {
-    couple: 'Nadia & Kwabena',
-    cities: 'Accra ↔ Montréal',
-    since: 'En couple, bientôt à Accra',
-    src: defaultAvatar('Femme', 8),
+    couple: 'Aroha & Tunde',
+    cities: 'Auckland ↔ Londres',
+    since: 'En couple, deux hémisphères',
+    src: '/photos/stories/aroha-tunde.jpg',
     quote:
-      'La distance nous a appris à parler vraiment. Deux fusceaux horaires, mille messages, et l’envie d’un même avenir. Nous construisons notre maison et notre vie.',
-    tags: ['Architecture', 'Lecture', 'Entrepreneuriat'],
+      'La distance nous a appris à parler vraiment. Douze heures de décalage, mille messages, et l’envie d’un même avenir. Nous partageons aujourd’hui deux hémisphères et une même maison.',
+    tags: ['Océan', 'Podcasts', 'Voyages'],
   },
   {
-    couple: 'Selam & Thomas',
-    cities: 'Nairobi ↔ Paris',
-    since: 'Premier rendez-vous à Rome',
-    src: defaultAvatar('Homme', 3),
+    couple: 'Priya & Sofía',
+    cities: 'Bengaluru ↔ Bogotá',
+    since: 'Premier rendez-vous à Lisbonne',
+    src: '/photos/stories/priya-sofia.jpg',
     quote:
-      'Le hasard d’un like, puis une conversation sur les cafés éthiopiens. On s’est retrouvés à Rome pour un week-end. C’était il y a un an, et on ne s’est plus quittés.',
-    tags: ['Café', 'Photographie', 'Italie'],
+      'Le hasard d’un like, puis une conversation sur la randonnée et le cinéma. On s’est retrouvées à Lisbonne, à mi-chemin de nos deux vies. C’était il y a un an, et on ne s’est plus quittées.',
+    tags: ['Danse', 'Randonnée', 'Cinéma'],
   },
 ];
 
@@ -49,10 +47,11 @@ export function StoriesPage() {
       <section className="editorial-hero">
         <div className="container">
           <span className="eyebrow"><Heart size={14} fill="currentColor" /> Histoires de rencontres</span>
-          <h1>Derrières les profils, <em>des vies qui se rencontrent.</em></h1>
+          <h1>Derrière les profils, <em>des vies qui se rencontrent.</em></h1>
           <p>
             Des premières conversations aux premiers billets d’avion, voici des histoires fictives qui illustrent
-            ce que Sankofa cherche à rendre possible : des liens sincères, par-delà les frontières.
+            ce que Sankofa cherche à rendre possible : des liens sincères, par-delà les frontières, les langues
+            et les cultures.
           </p>
         </div>
       </section>
@@ -62,7 +61,7 @@ export function StoriesPage() {
           {stories.map((story, index) => (
             <article key={story.couple} className={index % 2 === 0 ? 'story-card' : 'story-card reversed'}>
               <div className="story-visual">
-                <img src={story.src} alt={`Illustration de ${story.couple}`} />
+                <img src={story.src} alt={`Photo de ${story.couple}`} />
                 <span className="story-heart"><Heart size={18} fill="currentColor" /></span>
               </div>
               <div className="story-copy">
@@ -84,8 +83,9 @@ export function StoriesPage() {
         <div className="container story-note">
           <Sparkles size={17} />
           <p>
-            Toutes les histoires et tous les profils présentés sont fictifs. Sankofa est une démonstration produit
-            conçue pour illustrer une plateforme de rencontres complète.
+            Toutes les histoires et tous les profils présentés sont fictifs, illustrés par des photos générées
+            par IA. Sankofa est une démonstration produit conçue pour illustrer une plateforme de rencontres
+            mondiale complète.
           </p>
         </div>
       </section>

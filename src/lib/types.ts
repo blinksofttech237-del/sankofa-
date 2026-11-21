@@ -71,6 +71,7 @@ export interface Stats {
 export interface MeResponse {
   user: User;
   profile: Profile;
+  kyc: KycSummary;
   stats: Stats;
 }
 
@@ -253,4 +254,53 @@ export interface RegisterPayload {
   prefAgeMin?: number;
   prefAgeMax?: number;
   prefCountries?: string[];
+}
+
+export type KycStatus = 'none' | 'pending' | 'approved' | 'rejected';
+export type KycDocType = 'cni' | 'passport' | 'license';
+
+export interface KycSummary {
+  status: KycStatus;
+  docType: KycDocType | null;
+  reviewedAt: string | null;
+  rejectReason: string;
+  submittedAt: string | null;
+}
+
+export interface KycDetail {
+  docType: KycDocType;
+  fullName: string;
+  docNumber: string;
+  birthdate: string;
+  issuingCountry: string;
+  expiresAt: string | null;
+  hasFront: boolean;
+  hasBack: boolean;
+  hasSelfie: boolean;
+  updatedAt: string;
+}
+
+export interface KycDocTypeOption {
+  id: KycDocType;
+  label: string;
+  backRequired: boolean;
+}
+
+export interface KycResponse {
+  kyc: KycSummary;
+  detail: KycDetail | null;
+  verified: boolean;
+  docTypes: KycDocTypeOption[];
+}
+
+export interface KycSubmitPayload {
+  docType: KycDocType;
+  fullName: string;
+  docNumber: string;
+  birthdate: string;
+  issuingCountry: string;
+  expiresAt?: string | null;
+  front: string;
+  back?: string | null;
+  selfie: string;
 }

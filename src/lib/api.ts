@@ -3,6 +3,8 @@ import type {
   AuthResponse,
   BillingResponse,
   ConversationListResponse,
+  KycResponse,
+  KycSubmitPayload,
   LikesReceivedResponse,
   LikeResponse,
   MatchesResponse,
@@ -93,6 +95,15 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
 }
 
 export type ProfileFilters = Record<string, string | number | boolean | undefined | null>;
+
+async function authBlob(path: string): Promise<string> {
+  const token = tokenStore.get();
+  const response = await fetch(`${API_BASE}${path}`, {
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+  });
+  if (!response.ok) throw new ApiError('Document inaccessible.', response.status);
+  return URL.createObjectURL(await response.blob());
+}
 
 export const api = {
   config: () => request<AppConfig>('/config', { auth: false }),
@@ -203,6 +214,18 @@ export const api = {
 
   report: (userId: number, reason: string, details: string) =>
     request<{ ok: boolean }>('/reports', { method: 'POST', body: { userId, reason, details } }),
+
+  kycStatus: () => request<KycResponse>('/me/kyc'),
+
+  submitKyc: (payload: KycSubmitPayload) =>
+    request<{ ok: boolean; kyc: KycResponse['kyc']; detail: KycResponse['detail'] }>('/me/kyc', {
+      method: 'POST',
+      body: payload,
+    }),
+
+  cancelKyc: () => request<{ ok: boolean; kyc: KycResponse['kyc'] }>('/me/kyc', { method: 'DELETE' }),
+
+  kycFile: (kind: 'front' | 'back' | 'selfie') => authBlob(`/me/kyc/file/${kind}`),
 
   deleteAccount: () => request<{ ok: boolean }>('/me', { method: 'DELETE' }),
 };

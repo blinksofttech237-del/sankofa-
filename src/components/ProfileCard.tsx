@@ -21,7 +21,7 @@ export function ProfileCard({ profile, onLike, onPass, onSuper, showSuper, busy 
     <article className={cx('profile-card', profile.matched && 'is-matched', busy && 'is-busy')}>
       <Link to={`/profil/${profile.id}`} className="pc-link" aria-label={`Voir le profil de ${profile.firstName}`}>
         <div className="pc-media">
-          {photo ? <img src={photo} alt={`Portrait de ${profile.firstName}`} loading="lazy" /> : <div className="pc-placeholder" />}
+          {photo ? <img src={photo} alt={`Portrait de ${profile.firstName}`} /> : <div className="pc-placeholder" />}
           <span className="pc-gradient" aria-hidden="true" />
           <span className="pc-topline">
             {profile.compatibility != null && <CompatRing value={profile.compatibility} />}

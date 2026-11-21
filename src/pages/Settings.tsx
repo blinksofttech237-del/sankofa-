@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type ChangeEvent, type FormEvent } from 'r
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import {
   Ban,
+  BadgeCheck,
   Bell,
   Check,
   CheckCheck,
@@ -35,16 +36,18 @@ import {
 } from '../lib/utils';
 import { Avatar } from '../components/Avatar';
 import { PlanBadge, VerifiedBadge } from '../components/Badges';
+import { KycPanel } from '../components/KycPanel';
 import { Modal } from '../components/Modal';
 import { UpgradeDialog } from '../components/UpgradeDialog';
 
-type TabKey = 'profil' | 'photos' | 'preferences' | 'confidentialite' | 'securite' | 'abonnement';
+type TabKey = 'profil' | 'photos' | 'preferences' | 'confidentialite' | 'verification' | 'securite' | 'abonnement';
 
 const tabs: { key: TabKey; label: string; icon: typeof UserRound; hint: string }[] = [
   { key: 'profil', label: 'Mon profil', icon: UserRound, hint: 'Identité et présentation' },
   { key: 'photos', label: 'Photos', icon: Images, hint: 'Galerie et photo principale' },
   { key: 'preferences', label: 'Préférences', icon: SlidersHorizontal, hint: 'Critères de rencontre' },
   { key: 'confidentialite', label: 'Confidentialité', icon: ShieldCheck, hint: 'Visibilité et notifications' },
+  { key: 'verification', label: 'Vérification', icon: BadgeCheck, hint: 'Identité et badge vérifié' },
   { key: 'securite', label: 'Sécurité', icon: KeyRound, hint: 'Mot de passe et comptes bloqués' },
   { key: 'abonnement', label: 'Abonnement', icon: Crown, hint: 'Formule et facturation' },
 ];
@@ -803,6 +806,10 @@ export function SettingsPage() {
                 </div>
               </div>
             </section>
+          )}
+
+          {tab === 'verification' && (
+            <KycPanel countries={config?.countries ?? []} profile={profile} />
           )}
 
           {tab === 'securite' && (

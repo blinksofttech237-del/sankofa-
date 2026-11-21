@@ -17,20 +17,21 @@ import {
 import { PublicLayout } from '../components/PublicLayout';
 import { Avatar } from '../components/Avatar';
 import { CompatRing } from '../components/Badges';
-import { defaultAvatar } from '../lib/utils';
+
+const person = (slug: string) => `/photos/people/${slug}.jpg`;
 
 const heroFaces = [
-  { src: defaultAvatar('Femme', 2), name: 'Aminata', age: 29, city: 'Dakar', compat: 94, className: 'face-a' },
-  { src: defaultAvatar('Homme', 3), name: 'Kofi', age: 33, city: 'Paris', compat: 91, className: 'face-b' },
-  { src: defaultAvatar('Femme', 6), name: 'Léa', age: 27, city: 'Abidjan', compat: 88, className: 'face-c' },
-  { src: defaultAvatar('Homme', 7), name: 'Youssef', age: 31, city: 'Casablanca', compat: 86, className: 'face-d' },
+  { src: person('aicha'), name: 'Aïcha', age: 29, city: 'Abidjan', compat: 94, className: 'face-a' },
+  { src: person('kofi'), name: 'Kofi', age: 33, city: 'Paris', compat: 91, className: 'face-b' },
+  { src: person('mei'), name: 'Mei', age: 28, city: 'Shanghai', compat: 88, className: 'face-c' },
+  { src: person('mateo'), name: 'Mateo', age: 32, city: 'Mexico', compat: 86, className: 'face-d' },
 ];
 
 const steps = [
   {
     icon: Search,
     title: 'Racontez qui vous êtes',
-    text: 'Un profil qui vous ressemble : vos racines, votre quotidien, vos envies. Pas juste une photo et un prénom.',
+    text: 'Un profil qui vous ressemble : votre culture, votre quotidien, vos envies. Pas juste une photo et un prénom.',
   },
   {
     icon: Sparkles,
@@ -40,31 +41,31 @@ const steps = [
   {
     icon: MessageCircle,
     title: 'Écrivez la suite',
-    text: 'Likez, matchez, échangez. Quand le courant passe, il n’y a plus qu’à se rencontrer.',
+    text: 'Likez, matchez, échangez. Quand le courant passe, il n’y a plus qu’à se rencontrer, où que vous soyez.',
   },
 ];
 
 const testimonials = [
   {
     quote:
-      'Je cherchais quelqu’un qui comprenne à la fois mon accent et mes racines. Sur Sankofa, je n’ai pas eu besoin de traduire qui je suis.',
-    name: 'Awa & Julien',
-    detail: 'Lyon · ensemble depuis 2024',
-    src: defaultAvatar('Femme', 4),
+      'On s’est rencontrés autour d’une recette créole et d’un plan de voyage au Mexique. Deux cultures, une même envie de construire quelque chose.',
+    name: 'Camille & Mateo',
+    detail: 'Paris ↔ Mexico · ensemble depuis 2024',
+    src: person('camille'),
   },
   {
     quote:
       'La compatibilité sur les projets de vie m’a évité beaucoup de conversations sans issue. Ici, on va à l’essentiel avec douceur.',
-    name: 'Chidi & Sarah',
-    detail: 'Londres · mariés en 2025',
-    src: defaultAvatar('Homme', 5),
+    name: 'Mei & Luca',
+    detail: 'Shanghai ↔ Milan · mariés en 2025',
+    src: person('mei'),
   },
   {
     quote:
-      'Un like reçu un mardi soir, un premier café le dimanche. Deux ans plus tard, on construit une maison à Accra.',
-    name: 'Nadia & Kwabena',
-    detail: 'Accra · en couple',
-    src: defaultAvatar('Femme', 8),
+      'Un like reçu un mardi soir, un premier café le dimanche. Deux ans plus tard, on partage deux hémisphères et une même maison.',
+    name: 'Aroha & Tunde',
+    detail: 'Auckland ↔ Londres · en couple',
+    src: person('aroha'),
   },
 ];
 
@@ -73,6 +74,11 @@ const faqs = [
     question: 'Sankofa est-il gratuit ?',
     answer:
       'Créer un profil, parcourir les profils et recevoir des likes est gratuit. Vous pouvez envoyer jusqu’à 15 likes par jour et discuter avec vos matchs. Les abonnements Gold et Platinum débloquent les likes reçus, la messagerie illimitée et les filtres avancés.',
+  },
+  {
+    question: 'Sankofa est-il ouvert à tous les pays ?',
+    answer:
+      'Oui. Sankofa est une plateforme mondiale : nos membres vivent sur les cinq continents et parlent plus de quarante langues. Les filtres de pays, de langues et de centres d’intérêt vous aident à rencontrer des personnes proches de chez vous ou à l’autre bout du monde.',
   },
   {
     question: 'Comment fonctionne la compatibilité ?',
@@ -92,7 +98,7 @@ const faqs = [
   {
     question: 'S’agit-il d’un vrai site de rencontres ?',
     answer:
-      'Sankofa est une démonstration produit complète : les paiements sont simulés, les profils sont générés et les messages reçus des membres de démonstration sont automatiques. Aucune donnée réelle n’est demandée.',
+      'Sankofa est une démonstration produit complète : les paiements sont simulés, les profils sont fictifs et illustrés par des portraits générés par IA, et les messages reçus des membres de démonstration sont automatiques. Aucune donnée réelle n’est demandée.',
   },
 ];
 
@@ -102,13 +108,14 @@ export function HomePage() {
       <section className="hero">
         <div className="container hero-grid">
           <div className="hero-copy">
-            <span className="eyebrow"><Heart size={14} fill="currentColor" /> L’amour a des racines</span>
+            <span className="eyebrow"><Heart size={14} fill="currentColor" /> L’amour, sans frontières</span>
             <h1>
-              Rencontrez quelqu’un qui comprend <em>d’où vous venez.</em>
+              Rencontrez quelqu’un, <em>où que vous soyez.</em>
             </h1>
             <p>
-              Sankofa réunit des célibataires africains et de la diaspora qui cherchent une relation sincère,
-              sans frontières et sans masque. Des profils profonds, des affinités réelles.
+              Sankofa réunit des célibataires du monde entier — toutes les cultures, tous les continents —
+              qui cherchent une relation sincère, sans frontières et sans masque. Des profils profonds,
+              des affinités réelles.
             </p>
             <div className="hero-cta">
               <Link to="/inscription" className="btn btn-primary btn-lg">
@@ -120,12 +127,12 @@ export function HomePage() {
             </div>
             <div className="hero-trust">
               <div className="trust-faces">
-                <Avatar src={defaultAvatar('Femme', 1)} name="A" size="xs" />
-                <Avatar src={defaultAvatar('Homme', 2)} name="K" size="xs" />
-                <Avatar src={defaultAvatar('Femme', 5)} name="L" size="xs" />
-                <Avatar src={defaultAvatar('Homme', 8)} name="Y" size="xs" />
+                <Avatar src={person('aicha')} name="A" size="xs" />
+                <Avatar src={person('kofi')} name="K" size="xs" />
+                <Avatar src={person('priya')} name="P" size="xs" />
+                <Avatar src={person('haruto')} name="H" size="xs" />
               </div>
-              <span><strong>61 profils</strong> de démonstration · 24 villes · 3 continents</span>
+              <span><strong>36 profils</strong> de démonstration · 31 villes · 5 continents</span>
             </div>
           </div>
 
@@ -144,15 +151,15 @@ export function HomePage() {
             <div className="hero-card">
               <span className="hero-card-kicker"><Sparkles size={13} /> Affinité du jour</span>
               <div className="hero-card-row">
-                <Avatar src={defaultAvatar('Femme', 3)} name="Maya" size="sm" />
+                <Avatar src={person('priya')} name="Priya" size="sm" />
                 <div>
-                  <strong>Maya, 30</strong>
-                  <span>Montréal · orig. Côte d’Ivoire</span>
+                  <strong>Priya, 29</strong>
+                  <span>Bengaluru · Inde</span>
                 </div>
                 <CompatRing value={93} size={46} />
               </div>
               <div className="hero-card-tags">
-                <span>Cuisine</span><span>Voyages</span><span>Famille</span>
+                <span>Randonnée</span><span>Lecture</span><span>Voyages</span>
               </div>
             </div>
           </div>
@@ -160,7 +167,7 @@ export function HomePage() {
         <div className="container hero-values">
           <span><BadgeCheck size={17} /> Profils vérifiés</span>
           <span><ShieldCheck size={17} /> Modération humaine</span>
-          <span><Globe2 size={17} /> Afrique & diaspora</span>
+          <span><Globe2 size={17} /> 5 continents</span>
           <span><LockKeyhole size={17} /> Vie privée maîtrisée</span>
         </div>
       </section>
@@ -200,7 +207,7 @@ export function HomePage() {
             <ul className="compat-list">
               <li><Check size={16} /> Centres d’intérêt et langues en commun</li>
               <li><Check size={16} /> Même projet de relation</li>
-              <li><Check size={16} /> Racines, pays de résidence et écart d’âge</li>
+              <li><Check size={16} /> Origines, pays de résidence et écart d’âge</li>
               <li><Check size={16} /> Vérification et activité récente</li>
             </ul>
             <Link to="/inscription" className="btn btn-dark">
@@ -209,10 +216,10 @@ export function HomePage() {
           </div>
           <div className="compat-demo">
             <div className="compat-demo-card">
-              <img src={defaultAvatar('Femme', 7)} alt="" />
+              <img src={person('mei')} alt="" />
               <div className="compat-demo-body">
-                <strong>Selam, 28</strong>
-                <span>Nairobi · orig. Éthiopie</span>
+                <strong>Mei, 28</strong>
+                <span>Shanghai · Chine</span>
                 <CompatRing value={96} size={64} />
               </div>
             </div>
@@ -238,14 +245,14 @@ export function HomePage() {
           </div>
           <div className="home-faces">
             {[
-              { src: defaultAvatar('Femme', 2), name: 'Aminata', city: 'Dakar', label: 'Photographie · Cuisine' },
-              { src: defaultAvatar('Homme', 4), name: 'Tunde', city: 'Lagos', label: 'Entrepreneur · Musique' },
-              { src: defaultAvatar('Femme', 6), name: 'Léa', city: 'Abidjan', label: 'Architecte · Voyages' },
-              { src: defaultAvatar('Homme', 7), name: 'Youssef', city: 'Casablanca', label: 'Ingénieur · Randonnée' },
-              { src: defaultAvatar('Femme', 8), name: 'Nadia', city: 'Accra', label: 'Médecin · Lecture' },
+              { src: person('priya'), name: 'Priya', city: 'Bengaluru', label: 'Ingénieure · Randonnée' },
+              { src: person('haruto'), name: 'Haruto', city: 'Tokyo', label: 'Architecte · Design' },
+              { src: person('aroha'), name: 'Aroha', city: 'Auckland', label: 'Graphiste · Océan' },
+              { src: person('omar'), name: 'Omar', city: 'Dubaï', label: 'Entrepreneur · Voyages' },
+              { src: person('ingrid'), name: 'Ingrid', city: 'Oslo', label: 'Paysagiste · Nature' },
             ].map((face) => (
               <Link to="/inscription" key={face.name} className="home-face">
-                <img src={face.src} alt={`Portrait illustré de ${face.name}`} />
+                <img src={face.src} alt={`Portrait de ${face.name}`} />
                 <span className="home-face-shade" />
                 <span className="home-face-info">
                   <strong>{face.name}</strong>
@@ -256,7 +263,7 @@ export function HomePage() {
             ))}
           </div>
           <p className="home-faces-note">
-            Portraits illustrés de profils de démonstration. Créez votre compte pour rencontrer la communauté.
+            Portraits générés par IA pour la démonstration. Créez votre compte pour rencontrer la communauté.
           </p>
         </div>
       </section>
@@ -332,7 +339,7 @@ export function HomePage() {
             <span className="eyebrow">Questions fréquentes</span>
             <h2>Vous vous demandez peut-être…</h2>
             <p>
-              Sankofa est une application de démonstration complète. Les profils sont générés, les paiements
+              Sankofa est une application de démonstration complète. Les profils sont fictifs, les paiements
               simulés, et toutes les fonctionnalités sont explorables.
             </p>
             <Link to="/securite" className="text-link">Notre approche de la sécurité <ArrowRight size={15} /></Link>

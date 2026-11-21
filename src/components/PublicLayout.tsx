@@ -10,8 +10,8 @@ export function SiteFooter() {
         <div className="footer-brand">
           <Logo variant="light" />
           <p>
-            Des rencontres sérieuses entre l’Afrique et sa diaspora. Des profils qui racontent une histoire,
-            des affinités qui vont au-delà des frontières.
+            Des rencontres sérieuses, partout dans le monde. Des profils qui racontent une histoire,
+            des affinités qui vont au-delà des frontières, des langues et des cultures.
           </p>
           <div className="footer-social" aria-hidden="true">
             <span><Heart size={16} /></span>

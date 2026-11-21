@@ -111,13 +111,13 @@ export async function seedIfEmpty({ force = false } = {}) {
       const email = p.isDemo ? DEMO_EMAIL : `${slugName(p.firstName)}.${index + 1}@sankofa.demo`;
       const createdAt = p.isDemo ? daysAgo(60) : daysAgo(90 - (index % 60));
       const lastSeen = p.online ? iso(0) : iso(p.lastActiveMinutes ?? 60 * 24);
-      const photos = avatarPathsFor(index + 1);
+      const photos = p.photos ?? avatarPathsFor(index + 1);
       const prefs = p.isDemo
         ? { min: 24, max: 42 }
         : { min: p.gender === 'Homme' ? 24 : 26, max: p.gender === 'Homme' ? 42 : 48 };
       const userId = await insertUser(email, createdAt, lastSeen);
       await insertProfile(userId, p, index, birthdateFor(p.age, index), photos, prefs, createdAt, lastSeen);
-      people.push({ id: userId, firstName: p.firstName, gender: p.gender, avatarSeed: p.avatarSeed ?? userId + 300, email });
+      people.push({ id: userId, firstName: p.firstName, gender: p.gender, avatarSeed: p.avatarSeed ?? userId + 300, email, hasPhotos: !!p.photos });
     }
 
     const demoId = people[0].id;
@@ -314,7 +314,7 @@ export async function seedIfEmpty({ force = false } = {}) {
   });
 
   generateAvatars(
-    people.map((p) => ({ id: p.id, gender: p.gender, avatarSeed: p.avatarSeed })),
+    people.filter((p) => !p.hasPhotos).map((p) => ({ id: p.id, gender: p.gender, avatarSeed: p.avatarSeed })),
     { force: false },
   );
 

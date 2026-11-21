@@ -21,6 +21,7 @@ import { AdminLayout } from './admin/AdminLayout';
 import { DashboardPage } from './admin/DashboardPage';
 import { UsersPage } from './admin/UsersPage';
 import { ModerationPage } from './admin/ModerationPage';
+import { KycPage } from './admin/KycPage';
 import { MeetsPage } from './admin/MeetsPage';
 import { SubscriptionsPage } from './admin/SubscriptionsPage';
 import { CommunicationPage } from './admin/CommunicationPage';
@@ -115,6 +116,7 @@ export default function App() {
             <Route index element={<DashboardPage />} />
             <Route path="membres" element={<UsersPage />} />
             <Route path="moderation" element={<ModerationPage />} />
+            <Route path="verification" element={<KycPage />} />
             <Route path="rencontres" element={<MeetsPage />} />
             <Route path="abonnements" element={<SubscriptionsPage />} />
             <Route path="communication" element={<CommunicationPage />} />

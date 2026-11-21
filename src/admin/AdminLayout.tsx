@@ -8,6 +8,7 @@ import {
   ScrollText,
   ShieldAlert,
   ShieldCheck,
+  BadgeCheck,
   UserCog,
   UsersRound,
 } from 'lucide-react';
@@ -27,6 +28,7 @@ const navGroups = [
     label: 'Communauté',
     items: [
       { to: '/admin/moderation', label: 'Modération', icon: ShieldAlert },
+      { to: '/admin/verification', label: 'Vérification', icon: BadgeCheck },
       { to: '/admin/rencontres', label: 'Rencontres', icon: HeartHandshake },
     ],
   },
@@ -50,6 +52,7 @@ const titles: Record<string, { title: string; subtitle: string }> = {
   '/admin': { title: 'Tableau de bord', subtitle: 'Vue d’ensemble de la communauté Sankofa.' },
   '/admin/membres': { title: 'Membres', subtitle: 'Recherchez, vérifiez et gérez les comptes.' },
   '/admin/moderation': { title: 'Modération', subtitle: 'Signalements, sanctions et sécurité.' },
+  '/admin/verification': { title: 'Vérification d’identité', subtitle: 'Examinez les pièces d’identité et attribuez le badge vérifié.' },
   '/admin/rencontres': { title: 'Rencontres', subtitle: 'Tirage Sankofa et suivi de l’organisation.' },
   '/admin/abonnements': { title: 'Abonnements', subtitle: 'Paiements et revenus premium.' },
   '/admin/communication': { title: 'Communication', subtitle: 'Diffusions et notifications ciblées.' },

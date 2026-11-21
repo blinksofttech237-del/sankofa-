@@ -281,7 +281,7 @@ export function RegisterPage() {
             <ul className="register-bullets">
               <li><ShieldCheck size={16} /> Vos coordonnées ne sont jamais publiques.</li>
               <li><Heart size={16} /> Vous choisissez qui peut vous contacter.</li>
-              <li><Globe2 size={16} /> Afrique & diaspora, sans frontières.</li>
+              <li><Globe2 size={16} /> Des célibataires partout dans le monde.</li>
             </ul>
             <p className="register-login">
               Déjà membre ? <Link to="/connexion">Se connecter</Link>
@@ -419,7 +419,7 @@ export function RegisterPage() {
                           <input
                             value={form.city}
                             onChange={(event) => set('city', event.target.value)}
-                            placeholder="Paris, Dakar, Abidjan…"
+                            placeholder="Paris, Tokyo, São Paulo…"
                             maxLength={60}
                           />
                         </span>
@@ -462,7 +462,7 @@ export function RegisterPage() {
                       <input
                         value={form.headline}
                         onChange={(event) => set('headline', event.target.value)}
-                        placeholder="Ex. La tête à Paris, le cœur entre Accra et Lyon."
+                        placeholder="Ex. La tête à Paris, le cœur entre Tokyo et Montréal."
                         maxLength={120}
                       />
                     </label>

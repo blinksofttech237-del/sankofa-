@@ -5,13 +5,13 @@ import { PublicLayout } from '../components/PublicLayout';
 import { Avatar } from '../components/Avatar';
 import { useAuth } from '../context/AuthContext';
 import { ApiError } from '../lib/api';
-import { defaultAvatar, plural } from '../lib/utils';
+import { plural } from '../lib/utils';
 
 const showcase = [
-  { name: 'Aminata', src: '/avatars/default-f-2.svg' },
-  { name: 'Kofi', src: defaultAvatar('Homme', 3) },
-  { name: 'Léa', src: defaultAvatar('Femme', 6) },
-  { name: 'Youssef', src: defaultAvatar('Homme', 7) },
+  { name: 'Aïcha', src: '/photos/people/aicha.jpg' },
+  { name: 'Kofi', src: '/photos/people/kofi.jpg' },
+  { name: 'Mei', src: '/photos/people/mei.jpg' },
+  { name: 'Mateo', src: '/photos/people/mateo.jpg' },
 ];
 
 export function LoginPage() {

@@ -1,5 +1,7 @@
 import express from 'express';
-import { db, getProfileRow, getUserById, mapProfile } from './db.js';
+import fs from 'node:fs';
+import path from 'node:path';
+import { KYC_DIR, KYC_DOC_TYPES, ageFromBirthdate, db, getProfileRow, getUserById, mapProfile } from './db.js';
 import { createAdminToken, hashPassword, verifyAdminToken, verifyPassword } from './auth.js';
 
 const router = express.Router();
@@ -8,6 +10,8 @@ const PLAN_IDS = ['free', 'gold', 'platinum'];
 const ADMIN_ROLES = ['superadmin', 'moderator', 'support'];
 const MEET_ADMIN_STATUSES = ['pending', 'contacted', 'scheduled', 'completed', 'cancelled'];
 const REPORT_STATUSES = ['open', 'resolved', 'dismissed'];
+const KYC_STATUSES = ['pending', 'approved', 'rejected'];
+const KYC_DOC_LABELS = { cni: 'Carte nationale d’identité', passport: 'Passeport', license: 'Permis de conduire' };
 const AUDIENCES = ['all', 'active', 'free', 'gold', 'platinum', 'verified', 'suspended'];
 const DEFAULT_ADMIN_EMAIL = (process.env.ADMIN_EMAIL || 'admin@sankofa.app').toLowerCase();
 const DEFAULT_ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || 'AdminSankofa2026!';
@@ -200,6 +204,7 @@ router.get('/dashboard', ah(async (req, res) => {
         (SELECT COUNT(*) FROM messages) AS messages,
         (SELECT COUNT(*) FROM likes) AS likes,
         (SELECT COUNT(*) FROM reports WHERE status = 'open') AS open_reports,
+        (SELECT COUNT(*) FROM kyc_submissions WHERE status = 'pending') AS kyc_pending,
         (SELECT COUNT(*) FROM meets) AS meets,
         (SELECT COUNT(*) FROM meets WHERE status = 'accepted') AS accepted_meets,
         (SELECT COUNT(*) FROM meets WHERE status = 'funded') AS funded_meets,
@@ -278,6 +283,7 @@ router.get('/dashboard', ah(async (req, res) => {
       messages: Number(stats.messages),
       likes: Number(stats.likes),
       openReports: Number(stats.open_reports),
+      kycPending: Number(stats.kyc_pending),
       meets: Number(stats.meets),
       acceptedMeets: Number(stats.accepted_meets),
       fundedMeets: Number(stats.funded_meets),
@@ -910,6 +916,164 @@ router.patch('/admins/:id', superadminOnly, ah(async (req, res) => {
   await logAudit(req.adminId, 'admin.update', 'admin', id, updates.join(', '));
   const updated = await getAdminById(id);
   res.json({ ok: true, admin: publicAdmin(updated) });
+}));
+
+function maskDocNumber(value) {
+  const v = String(value || '');
+  if (!v) return '';
+  if (v.length <= 4) return '•'.repeat(v.length);
+  return `${v.slice(0, 2)}${'•'.repeat(Math.max(3, v.length - 4))}${v.slice(-2)}`;
+}
+
+const KYC_SELECT = `SELECT k.*, p.first_name, p.avatar, p.country, p.city, p.birthdate, p.verified,
+                           u.email, u.plan, ad.name AS reviewer_name
+                    FROM kyc_submissions k
+                    JOIN profiles p ON p.user_id = k.user_id
+                    JOIN users u ON u.id = k.user_id
+                    LEFT JOIN admins ad ON ad.id = k.reviewed_by`;
+
+function kycAdminRow(row) {
+  return {
+    id: row.id,
+    userId: row.user_id,
+    member: {
+      id: row.user_id,
+      name: row.first_name,
+      avatar: row.avatar,
+      email: row.email,
+      country: row.country,
+      city: row.city,
+      age: ageFromBirthdate(row.birthdate),
+      verified: !!row.verified,
+      plan: row.plan,
+    },
+    docType: row.doc_type,
+    docLabel: KYC_DOC_LABELS[row.doc_type] || row.doc_type,
+    fullName: row.full_name,
+    docNumberMasked: maskDocNumber(row.doc_number),
+    issuingCountry: row.issuing_country,
+    status: row.status,
+    rejectReason: row.reject_reason || '',
+    submittedAt: row.created_at,
+    reviewedAt: row.reviewed_at,
+    reviewerName: row.reviewer_name || null,
+  };
+}
+
+router.get('/kyc', ah(async (req, res) => {
+  const { page, limit, offset } = pageParams(req);
+  const status = KYC_STATUSES.includes(req.query.status) ? req.query.status : '';
+  const docType = KYC_DOC_TYPES.includes(req.query.docType) ? req.query.docType : '';
+  const q = clean(req.query.q, 80);
+  const clauses = [];
+  const params = [];
+  if (status) { clauses.push('k.status = ?'); params.push(status); }
+  if (docType) { clauses.push('k.doc_type = ?'); params.push(docType); }
+  if (q) {
+    clauses.push('(p.first_name ILIKE ? OR u.email ILIKE ? OR k.full_name ILIKE ?)');
+    params.push(like(q), like(q), like(q));
+  }
+  const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
+  const totalRow = await db.prepare(`SELECT COUNT(*) AS n FROM kyc_submissions k JOIN profiles p ON p.user_id = k.user_id JOIN users u ON u.id = k.user_id ${where}`).get(...params);
+  const rows = await db
+    .prepare(`${KYC_SELECT} ${where} ORDER BY CASE WHEN k.status = 'pending' THEN 0 ELSE 1 END, k.created_at DESC LIMIT ? OFFSET ?`)
+    .all(...params, limit, offset);
+  const counts = await db.prepare('SELECT status, COUNT(*) AS n FROM kyc_submissions GROUP BY status').all();
+  const countMap = counts.reduce((acc, row) => ({ ...acc, [row.status]: Number(row.n) }), {});
+  res.json({
+    items: rows.map(kycAdminRow),
+    counts: { pending: countMap.pending || 0, approved: countMap.approved || 0, rejected: countMap.rejected || 0 },
+    pagination: pagination(page, limit, Number(totalRow.n)),
+  });
+}));
+
+router.get('/kyc/:id', ah(async (req, res) => {
+  const id = Number(req.params.id);
+  const row = await db.prepare(`${KYC_SELECT} WHERE k.id = ?`).get(id);
+  if (!row) return res.status(404).json({ error: 'Demande de vérification introuvable.' });
+  const profile = mapProfile(await getProfileRow(row.user_id));
+  const user = await getUserById(row.user_id);
+  const base = `/api/admin/kyc/${id}/file`;
+  res.json({
+    submission: {
+      ...kycAdminRow(row),
+      docNumber: row.doc_number,
+      birthdate: row.birthdate,
+      expiresAt: row.expires_at,
+      hasFront: !!row.front_file,
+      hasBack: !!row.back_file,
+      hasSelfie: !!row.selfie_file,
+      files: {
+        front: row.front_file ? `${base}/front` : null,
+        back: row.back_file ? `${base}/back` : null,
+        selfie: row.selfie_file ? `${base}/selfie` : null,
+      },
+    },
+    member: profile,
+    account: {
+      email: user.email,
+      plan: user.plan,
+      createdAt: user.created_at,
+      lastSeen: user.last_seen,
+      suspended: !!user.suspended_at,
+      suspendedReason: user.suspended_reason || '',
+    },
+  });
+}));
+
+router.get('/kyc/:id/file/:kind', ah(async (req, res) => {
+  const id = Number(req.params.id);
+  const kind = req.params.kind;
+  if (!['front', 'back', 'selfie'].includes(kind)) return res.status(400).json({ error: 'Document invalide.' });
+  const row = await db.prepare('SELECT * FROM kyc_submissions WHERE id = ?').get(id);
+  const filename = row?.[`${kind}_file`];
+  if (!filename) return res.status(404).json({ error: 'Document introuvable.' });
+  const filePath = path.join(KYC_DIR, path.basename(filename));
+  if (!fs.existsSync(filePath)) return res.status(404).json({ error: 'Document introuvable.' });
+  res.setHeader('Cache-Control', 'private, no-store');
+  res.sendFile(filePath);
+}));
+
+router.post('/kyc/:id/approve', ah(async (req, res) => {
+  const id = Number(req.params.id);
+  const row = await db.prepare('SELECT * FROM kyc_submissions WHERE id = ?').get(id);
+  if (!row) return res.status(404).json({ error: 'Demande de vérification introuvable.' });
+  const now = isoNow();
+  await db
+    .prepare("UPDATE kyc_submissions SET status = 'approved', reject_reason = '', reviewed_by = ?, reviewed_at = ?, updated_at = ? WHERE id = ?")
+    .run(req.adminId, now, now, id);
+  await db.prepare('UPDATE profiles SET verified = 1, updated_at = ? WHERE user_id = ?').run(now, row.user_id);
+  await logAudit(req.adminId, 'kyc.approve', 'kyc', id, `${KYC_DOC_LABELS[row.doc_type] || row.doc_type} — ${row.full_name}`);
+  await notification(
+    row.user_id,
+    'system',
+    'Identité vérifiée ✓',
+    'Félicitations, votre identité a été vérifiée. Votre profil porte désormais le badge vérifié et inspire confiance à toute la communauté.',
+    '/parametres?tab=verification',
+  );
+  res.json({ ok: true, status: 'approved' });
+}));
+
+router.post('/kyc/:id/reject', ah(async (req, res) => {
+  const id = Number(req.params.id);
+  const row = await db.prepare('SELECT * FROM kyc_submissions WHERE id = ?').get(id);
+  if (!row) return res.status(404).json({ error: 'Demande de vérification introuvable.' });
+  const reason = clean(req.body?.reason, 500);
+  if (reason.length < 3) return res.status(400).json({ error: 'Indiquez un motif de rejet (au moins 3 caractères).' });
+  const now = isoNow();
+  await db
+    .prepare("UPDATE kyc_submissions SET status = 'rejected', reject_reason = ?, reviewed_by = ?, reviewed_at = ?, updated_at = ? WHERE id = ?")
+    .run(reason, req.adminId, now, now, id);
+  await db.prepare('UPDATE profiles SET verified = 0, updated_at = ? WHERE user_id = ?').run(now, row.user_id);
+  await logAudit(req.adminId, 'kyc.reject', 'kyc', id, reason);
+  await notification(
+    row.user_id,
+    'system',
+    'Vérification d’identité refusée',
+    `Votre document n’a pas pu être validé. Motif : ${reason}. Vous pouvez soumettre un nouveau document conforme.`,
+    '/parametres?tab=verification',
+  );
+  res.json({ ok: true, status: 'rejected' });
 }));
 
 export default router;

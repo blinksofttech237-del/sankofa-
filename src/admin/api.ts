@@ -260,6 +260,66 @@ export interface AdminDashboard {
   generatedAt: string;
 }
 
+export interface AdminKycMember {
+  id: number;
+  name: string;
+  avatar: string | null;
+  email: string;
+  country: string;
+  city: string;
+  age: number;
+  verified: boolean;
+  plan: string;
+}
+
+export interface AdminKycItem {
+  id: number;
+  userId: number;
+  member: AdminKycMember;
+  docType: string;
+  docLabel: string;
+  fullName: string;
+  docNumberMasked: string;
+  issuingCountry: string;
+  status: 'pending' | 'approved' | 'rejected' | string;
+  rejectReason: string;
+  submittedAt: string;
+  reviewedAt: string | null;
+  reviewerName: string | null;
+}
+
+export interface AdminKycSubmission extends AdminKycItem {
+  docNumber: string;
+  birthdate: string;
+  expiresAt: string | null;
+  hasFront: boolean;
+  hasBack: boolean;
+  hasSelfie: boolean;
+  files: { front: string | null; back: string | null; selfie: string | null };
+}
+
+export interface AdminKycDetail {
+  submission: AdminKycSubmission;
+  member: AdminProfile;
+  account: {
+    email: string;
+    plan: string;
+    createdAt: string;
+    lastSeen: string;
+    suspended: boolean;
+    suspendedReason: string;
+  };
+}
+
+async function adminAuthBlob(path: string): Promise<string> {
+  const token = adminTokenStore.get();
+  const response = await fetch(`${BASE}${path}`, {
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+  });
+  if (!response.ok) throw new AdminApiError('Document inaccessible.', response.status);
+  return URL.createObjectURL(await response.blob());
+}
+
 export const adminApi = {
   login: (email: string, password: string) =>
     request<{ token: string; admin: Admin }>('/auth/login', { method: 'POST', body: { email, password }, auth: false }),
@@ -353,4 +413,20 @@ export const adminApi = {
 
   updateAdmin: (id: number, payload: Record<string, unknown>) =>
     request<{ ok: boolean; admin: Admin }>(`/admins/${id}`, { method: 'PATCH', body: payload }),
+
+  kycList: (params: Record<string, string | number | undefined>) =>
+    request<{
+      items: AdminKycItem[];
+      counts: { pending: number; approved: number; rejected: number };
+      pagination: Pagination;
+    }>(`/kyc${qs(params)}`),
+
+  kycDetail: (id: number) => request<AdminKycDetail>(`/kyc/${id}`),
+
+  kycFile: (id: number, kind: 'front' | 'back' | 'selfie') => adminAuthBlob(`/kyc/${id}/file/${kind}`),
+
+  approveKyc: (id: number) => request<{ ok: boolean; status: string }>(`/kyc/${id}/approve`, { method: 'POST' }),
+
+  rejectKyc: (id: number, reason: string) =>
+    request<{ ok: boolean; status: string }>(`/kyc/${id}/reject`, { method: 'POST', body: { reason } }),
 };

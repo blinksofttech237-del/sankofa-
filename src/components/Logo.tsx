@@ -31,7 +31,7 @@ export function Logo({ variant = 'dark', compact = false, to = '/', className }:
       {!compact && (
         <span className="logo-word">
           <span className="logo-name">SANKOFA</span>
-          <span className="logo-tag">Rencontres afro & diaspora</span>
+          <span className="logo-tag">Rencontres dans le monde entier</span>
         </span>
       )}
     </Link>

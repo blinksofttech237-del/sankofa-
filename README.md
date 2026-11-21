@@ -1,6 +1,6 @@
-# Sankofa — Rencontres afro & diaspora
+# Sankofa — Rencontres dans le monde entier
 
-Application de rencontres full-stack complète, en français, inspirée des codes des plateformes de rencontres afro-diasporiques (référence d'étude : AfroIntroductions). Le produit, la marque **Sankofa**, les textes, les illustrations et les données sont originaux. Ce projet est une démonstration : aucun paiement réel n'est effectué et aucune affiliation avec AfroIntroductions n'existe.
+Application de rencontres full-stack complète, en français, ouverte à tous les pays et à toutes les cultures : membres sur les cinq continents, plus de quarante langues et une centaine de pays dans les filtres. Le produit, la marque **Sankofa**, les textes et les données sont originaux ; les portraits et photos d'histoires sont générés par IA pour la démonstration. Ce projet est une démonstration : aucun paiement réel n'est effectué.
 
 ## Démarrage rapide
 
@@ -117,7 +117,8 @@ src/
   lib/          api.ts (client typé), types.ts, utils.ts
   styles.css    Design system complet (tokens, composants, responsive)
   admin/admin.css  Styles dédiés au back-office
-public/avatars/ Avatars SVG générés (profils de démo)
+public/avatars/ Avatars SVG de secours (nouveaux comptes)
+public/photos/  Portraits photoréalistes générés par IA (36 profils de démo, 4 histoires)
 data/           Base SQLite d'origine (migrable) et secret de session
 ```
 
@@ -155,4 +156,4 @@ L'authentification utilise un jeton porteur signé (HMAC) stocké dans `localSto
 
 ## Crédits
 
-Direction artistique, textes et code originaux. Avatars SVG générés pour la démonstration. Polices Fraunces et Manrope via Google Fonts.
+Direction artistique, textes et code originaux. Portraits et photos d'histoires générés par IA pour la démonstration (personnes fictives) ; avatars SVG illustrés en secours pour les nouveaux comptes. Polices Fraunces et Manrope via Google Fonts.

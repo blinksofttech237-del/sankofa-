@@ -32,7 +32,7 @@ function metaFor(pathname: string) {
   if (pageMeta[pathname]) return pageMeta[pathname];
   if (pathname.startsWith('/profil/')) return { title: 'Profil', subtitle: 'Un profil, une histoire.' };
   if (pathname.startsWith('/messages/')) return pageMeta['/messages'];
-  return { title: 'Sankofa', subtitle: 'L’amour a des racines.' };
+  return { title: 'Sankofa', subtitle: 'Des rencontres, partout dans le monde.' };
 }
 
 export function AppShell({ children }: { children?: ReactNode }) {

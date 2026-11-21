@@ -19,8 +19,11 @@ try {
 
 export const DATA_DIR = path.join(ROOT_DIR, 'data');
 export const UPLOAD_DIR = path.resolve(__dirname, 'uploads');
+// Les pièces d'identité KYC sont sensibles : stockage hors du dossier /uploads servi publiquement.
+export const KYC_DIR = path.resolve(__dirname, 'kyc-files');
 fs.mkdirSync(DATA_DIR, { recursive: true });
 fs.mkdirSync(UPLOAD_DIR, { recursive: true });
+fs.mkdirSync(KYC_DIR, { recursive: true });
 
 const { Pool, types } = pg;
 types.setTypeParser(20, (value) => Number(value));
@@ -165,6 +168,23 @@ export function getProfileRow(userId) {
      FROM profiles p JOIN users u ON u.id = p.user_id WHERE p.user_id = ?`,
     userId,
   );
+}
+
+export const KYC_DOC_TYPES = ['cni', 'passport', 'license'];
+
+export function getKycRow(userId) {
+  return get('SELECT * FROM kyc_submissions WHERE user_id = ?', userId);
+}
+
+export function kycSummary(row) {
+  if (!row) return { status: 'none', docType: null, reviewedAt: null, rejectReason: '', submittedAt: null };
+  return {
+    status: row.status,
+    docType: row.doc_type,
+    reviewedAt: row.reviewed_at,
+    rejectReason: row.reject_reason || '',
+    submittedAt: row.created_at,
+  };
 }
 
 export function mapProfile(row) {

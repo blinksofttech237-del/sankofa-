@@ -15,7 +15,7 @@ export function Avatar({ src, name, size = 'md', online, className, imgProps }: 
   return (
     <span className={cx('avatar', `avatar-${size}`, className)}>
       {src && !failed ? (
-        <img src={src} alt={name} onError={() => setFailed(true)} loading="lazy" {...imgProps} />
+        <img src={src} alt={name} onError={() => setFailed(true)} {...imgProps} />
       ) : (
         <span className="avatar-fallback" aria-hidden="true">
           {initials(name)}

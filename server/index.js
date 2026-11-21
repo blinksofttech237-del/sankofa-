@@ -6,16 +6,20 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   UPLOAD_DIR,
+  KYC_DIR,
+  KYC_DOC_TYPES,
   areBlocked,
   compatibility,
   conversationForUser,
   db,
   findConversation,
   findMatch,
+  getKycRow,
   getProfileRow,
   getUserByEmail,
   getUserById,
   initDb,
+  kycSummary,
   likesRemaining,
   likesYouRows,
   mapProfile,
@@ -121,7 +125,7 @@ const isEmail = (value) => /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(String(value || 
 const asBool = (value) => value === true || value === 1 || value === '1';
 
 function allowedAvatar(value, gender) {
-  if (typeof value === 'string' && (/^\/avatars\/[a-zA-Z0-9._-]+\.svg$/.test(value) || /^\/uploads\/[a-zA-Z0-9._-]+\.(png|jpe?g|webp)$/.test(value))) {
+  if (typeof value === 'string' && (/^\/avatars\/[a-zA-Z0-9._-]+\.svg$/.test(value) || /^\/uploads\/[a-zA-Z0-9._-]+\.(png|jpe?g|webp)$/.test(value) || /^\/photos\/(people|stories)\/[a-zA-Z0-9._-]+\.jpg$/.test(value))) {
     return value;
   }
   const letter = gender === 'Homme' ? 'h' : gender === 'Non-binaire' ? 'n' : 'f';
@@ -191,6 +195,7 @@ async function mePayload(userId) {
   return {
     user: { ...publicUser(user), ...planInfo(user) },
     profile,
+    kyc: kycSummary(await getKycRow(userId)),
     stats: {
       unreadNotifications: unread.notifications,
       unreadMessages: unread.messages,
@@ -1258,6 +1263,165 @@ app.delete('/api/me/photos', authRequired, h(async (req, res) => {
     req.userId,
   );
   res.json({ photos: nextPhotos, avatar });
+}));
+
+const KYC_DOC_LABELS = { cni: 'Carte nationale d’identité', passport: 'Passeport', license: 'Permis de conduire' };
+const KYC_MAX_BYTES = 8 * 1024 * 1024;
+
+function saveKycImage(dataUrl, userId, kind) {
+  const match = /^data:image\/(png|jpeg|jpg|webp);base64,([A-Za-z0-9+/=\s]+)$/.exec(String(dataUrl || ''));
+  if (!match) throw Object.assign(new Error('Format d’image non pris en charge (PNG, JPEG ou WebP).'), { status: 400 });
+  const ext = match[1] === 'jpeg' ? 'jpg' : match[1];
+  const buffer = Buffer.from(match[2], 'base64');
+  if (buffer.length > KYC_MAX_BYTES) throw Object.assign(new Error('L’image dépasse 8 Mo.'), { status: 413 });
+  if (buffer.length < 1024) throw Object.assign(new Error('L’image semble vide ou corrompue.'), { status: 400 });
+  const filename = `kyc-${userId}-${kind}-${Date.now()}-${crypto.randomBytes(5).toString('hex')}.${ext}`;
+  fs.writeFileSync(path.join(KYC_DIR, filename), buffer);
+  return filename;
+}
+
+function removeKycFiles(row) {
+  if (!row) return;
+  for (const key of ['front_file', 'back_file', 'selfie_file']) {
+    const name = row[key];
+    if (!name) continue;
+    try {
+      fs.unlinkSync(path.join(KYC_DIR, path.basename(name)));
+    } catch {
+      // fichier déjà supprimé
+    }
+  }
+}
+
+function kycMemberDetail(row) {
+  if (!row) return null;
+  return {
+    docType: row.doc_type,
+    fullName: row.full_name,
+    docNumber: row.doc_number,
+    birthdate: row.birthdate,
+    issuingCountry: row.issuing_country,
+    expiresAt: row.expires_at,
+    hasFront: !!row.front_file,
+    hasBack: !!row.back_file,
+    hasSelfie: !!row.selfie_file,
+    updatedAt: row.updated_at,
+  };
+}
+
+app.get('/api/me/kyc', authRequired, h(async (req, res) => {
+  const row = await getKycRow(req.userId);
+  const profile = await getProfileRow(req.userId);
+  res.json({
+    kyc: kycSummary(row),
+    detail: kycMemberDetail(row),
+    verified: !!profile?.verified,
+    docTypes: KYC_DOC_TYPES.map((id) => ({ id, label: KYC_DOC_LABELS[id], backRequired: id !== 'passport' })),
+  });
+}));
+
+app.post('/api/me/kyc', authRequired, h(async (req, res) => {
+  const body = req.body || {};
+  const docType = clean(body.docType, 20);
+  if (!KYC_DOC_TYPES.includes(docType)) return res.status(400).json({ error: 'Type de document invalide.' });
+  const fullName = clean(body.fullName, 120);
+  if (fullName.length < 3) return res.status(400).json({ error: 'Indiquez le nom complet figurant sur le document.', field: 'fullName' });
+  const docNumber = clean(body.docNumber, 60);
+  if (docNumber.length < 3) return res.status(400).json({ error: 'Indiquez le numéro du document.', field: 'docNumber' });
+  const birthdate = clean(body.birthdate, 20);
+  const birth = new Date(birthdate);
+  if (!birthdate || Number.isNaN(birth.getTime())) return res.status(400).json({ error: 'Date de naissance invalide.', field: 'birthdate' });
+  const age = (Date.now() - birth.getTime()) / (365.25 * 24 * 3600 * 1000);
+  if (age < 18) return res.status(400).json({ error: 'La vérification d’identité est réservée aux membres majeurs.', field: 'birthdate' });
+  if (age > 120) return res.status(400).json({ error: 'Date de naissance invalide.', field: 'birthdate' });
+  const issuingCountry = clean(body.issuingCountry, 80);
+  if (!issuingCountry) return res.status(400).json({ error: 'Indiquez le pays de délivrance du document.', field: 'issuingCountry' });
+  let expiresAt = clean(body.expiresAt, 20) || null;
+  if (expiresAt) {
+    const exp = new Date(expiresAt);
+    if (Number.isNaN(exp.getTime())) return res.status(400).json({ error: 'Date d’expiration invalide.', field: 'expiresAt' });
+    if (exp.getTime() < Date.now()) return res.status(400).json({ error: 'Le document fourni est expiré.', field: 'expiresAt' });
+    expiresAt = exp.toISOString().slice(0, 10);
+  }
+  const backRequired = docType !== 'passport';
+  if (!body.front) return res.status(400).json({ error: 'Ajoutez le recto du document.', field: 'front' });
+  if (backRequired && !body.back) return res.status(400).json({ error: 'Ajoutez le verso du document.', field: 'back' });
+  if (!body.selfie) return res.status(400).json({ error: 'Ajoutez un selfie de vérification.', field: 'selfie' });
+
+  const existing = await getKycRow(req.userId);
+  if (existing && existing.status === 'pending') {
+    return res.status(409).json({ error: 'Une vérification est déjà en cours d’examen. Patientez ou annulez-la avant d’en soumettre une nouvelle.' });
+  }
+
+  let frontFile;
+  let backFile = null;
+  let selfieFile;
+  try {
+    frontFile = saveKycImage(body.front, req.userId, 'front');
+    if (backRequired) backFile = saveKycImage(body.back, req.userId, 'back');
+    selfieFile = saveKycImage(body.selfie, req.userId, 'selfie');
+  } catch (err) {
+    for (const name of [frontFile, backFile, selfieFile]) {
+      if (name) { try { fs.unlinkSync(path.join(KYC_DIR, name)); } catch { /* ignore */ } }
+    }
+    return res.status(err.status || 400).json({ error: err.message || 'Image invalide.' });
+  }
+
+  const now = isoNow();
+  try {
+    await transaction(async (tx) => {
+      await tx.run(
+        `INSERT INTO kyc_submissions
+          (user_id, doc_type, full_name, doc_number, birthdate, issuing_country, expires_at, front_file, back_file, selfie_file, status, reject_reason, reviewed_by, reviewed_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', '', NULL, NULL, ?, ?)
+         ON CONFLICT (user_id) DO UPDATE SET
+           doc_type = EXCLUDED.doc_type, full_name = EXCLUDED.full_name, doc_number = EXCLUDED.doc_number,
+           birthdate = EXCLUDED.birthdate, issuing_country = EXCLUDED.issuing_country, expires_at = EXCLUDED.expires_at,
+           front_file = EXCLUDED.front_file, back_file = EXCLUDED.back_file, selfie_file = EXCLUDED.selfie_file,
+           status = 'pending', reject_reason = '', reviewed_by = NULL, reviewed_at = NULL,
+           created_at = EXCLUDED.created_at, updated_at = EXCLUDED.updated_at`,
+        req.userId, docType, fullName, docNumber, birthdate.slice(0, 10), issuingCountry, expiresAt,
+        frontFile, backFile, selfieFile, now, now,
+      );
+      await tx.run('UPDATE profiles SET verified = 0, updated_at = ? WHERE user_id = ?', now, req.userId);
+    });
+  } catch (err) {
+    for (const name of [frontFile, backFile, selfieFile]) {
+      if (name) { try { fs.unlinkSync(path.join(KYC_DIR, name)); } catch { /* ignore */ } }
+    }
+    throw err;
+  }
+  removeKycFiles(existing);
+  await notify(
+    req.userId,
+    'system',
+    'Vérification d’identité envoyée',
+    `Votre ${KYC_DOC_LABELS[docType].toLowerCase()} a bien été reçu. Notre équipe examine votre dossier sous 24 à 48 h.`,
+    '/parametres?tab=verification',
+  );
+  const row = await getKycRow(req.userId);
+  res.json({ ok: true, kyc: kycSummary(row), detail: kycMemberDetail(row) });
+}));
+
+app.get('/api/me/kyc/file/:kind', authRequired, h(async (req, res) => {
+  const kind = req.params.kind;
+  if (!['front', 'back', 'selfie'].includes(kind)) return res.status(400).json({ error: 'Document invalide.' });
+  const row = await getKycRow(req.userId);
+  const filename = row?.[`${kind}_file`];
+  if (!filename) return res.status(404).json({ error: 'Document introuvable.' });
+  const filePath = path.join(KYC_DIR, path.basename(filename));
+  if (!fs.existsSync(filePath)) return res.status(404).json({ error: 'Document introuvable.' });
+  res.setHeader('Cache-Control', 'private, no-store');
+  res.sendFile(filePath);
+}));
+
+app.delete('/api/me/kyc', authRequired, h(async (req, res) => {
+  const row = await getKycRow(req.userId);
+  if (!row) return res.status(404).json({ error: 'Aucune vérification en cours.' });
+  if (row.status !== 'pending') return res.status(400).json({ error: 'Seule une vérification en attente peut être annulée.' });
+  removeKycFiles(row);
+  await db.prepare('DELETE FROM kyc_submissions WHERE user_id = ?').run(req.userId);
+  res.json({ ok: true, kyc: kycSummary(null) });
 }));
 
 app.put('/api/me/password', authRequired, h(async (req, res) => {
