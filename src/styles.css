@@ -9083,3 +9083,36 @@ textarea:focus-visible,
     min-height: 44px;
   }
 }
+
+/* Aperçu de son propre profil */
+.own-profile-card {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 12px 14px;
+  padding: 18px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--cream);
+}
+.own-profile-icon {
+  display: grid;
+  place-items: center;
+  width: 40px;
+  height: 40px;
+  border-radius: 12px;
+  background: var(--clay-soft);
+  color: var(--clay-deep);
+}
+.own-profile-card strong {
+  display: block;
+  margin-bottom: 4px;
+}
+.own-profile-card span {
+  color: var(--ink-muted);
+  font-size: 0.88rem;
+}
+.own-profile-actions {
+  grid-column: 1 / -1;
+  display: grid;
+  gap: 10px;
+}

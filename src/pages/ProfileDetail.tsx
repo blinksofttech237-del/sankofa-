@@ -14,6 +14,9 @@ import {
   MapPin,
   MessageCircle,
   MoreHorizontal,
+  Eye,
+  Images,
+  Pencil,
   Ruler,
   ShieldCheck,
   Sparkles,
@@ -193,6 +196,9 @@ export function ProfileDetailPage() {
   }
   if (!reasons.length) reasons.push('Un profil à découvrir, au-delà des critères.');
 
+  // Sur son propre profil : aperçu « tel que les autres le voient », sans actions de rencontre.
+  const isOwn = !!me && me.profile.id === profile.id;
+
   const detailRows = [
     { icon: Briefcase, label: 'Profession', value: profile.profession },
     { icon: GraduationCap, label: 'Études', value: profile.education },
@@ -211,13 +217,15 @@ export function ProfileDetailPage() {
           <span className="detail-activity">
             {profile.online ? <><span className="online-dot" /> En ligne</> : lastActiveLabel(profile)}
           </span>
-          <details className="detail-menu">
-            <summary aria-label="Plus d’options"><MoreHorizontal size={18} /></summary>
-            <div className="detail-menu-pop">
-              <button type="button" onClick={() => setReportOpen(true)}><Flag size={15} /> Signaler ce profil</button>
-              <button type="button" onClick={() => setBlockOpen(true)}><Ban size={15} /> Bloquer ce membre</button>
-            </div>
-          </details>
+          {!isOwn && (
+            <details className="detail-menu">
+              <summary aria-label="Plus d’options"><MoreHorizontal size={18} /></summary>
+              <div className="detail-menu-pop">
+                <button type="button" onClick={() => setReportOpen(true)}><Flag size={15} /> Signaler ce profil</button>
+                <button type="button" onClick={() => setBlockOpen(true)}><Ban size={15} /> Bloquer ce membre</button>
+              </div>
+            </details>
+          )}
         </div>
       </div>
 
@@ -341,6 +349,23 @@ export function ProfileDetailPage() {
             </div>
           </div>
 
+          {isOwn ? (
+            <div className="own-profile-card">
+              <span className="own-profile-icon"><Eye size={20} /></span>
+              <div>
+                <strong>Votre profil, tel que les autres membres le voient</strong>
+                <span>Un profil complet avec plusieurs photos reçoit beaucoup plus de likes.</span>
+              </div>
+              <div className="own-profile-actions">
+                <Link to="/parametres?tab=profil" className="btn btn-primary btn-block">
+                  <Pencil size={16} /> Modifier mon profil
+                </Link>
+                <Link to="/parametres?tab=photos" className="btn btn-outline btn-block">
+                  <Images size={16} /> Gérer mes photos
+                </Link>
+              </div>
+            </div>
+          ) : (<>
           <div className="compat-card">
             <CompatRing value={profile.compatibility ?? 0} size={76} />
             <div>
@@ -388,9 +413,13 @@ export function ProfileDetailPage() {
             </div>
           </div>
 
-          <p className="detail-disclaimer">
-            Profil de démonstration. Les informations affichées sont fictives.
-          </p>
+          </>)}
+
+          {!isOwn && (
+            <p className="detail-disclaimer">
+              Profil de démonstration. Les informations affichées sont fictives.
+            </p>
+          )}
         </aside>
       </div>
 
