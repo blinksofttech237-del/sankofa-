@@ -19,6 +19,7 @@ import { useToast } from '../context/ToastContext';
 import { api, ApiError } from '../lib/api';
 import type { Conversation, Message, MessagesResponse } from '../lib/types';
 import { cx, dayLabel, formatTime, isPremium, shortDayLabel, timeAgo } from '../lib/utils';
+import { containsContact } from '../lib/contacts';
 import { Avatar } from '../components/Avatar';
 import { KycVerifiedBadge, VerifiedBadge } from '../components/Badges';
 import { EmptyState } from '../components/EmptyState';
@@ -180,6 +181,9 @@ export function MessagesPage() {
     setDraft('');
     try {
       const response = await api.sendMessage(conversationId, text);
+      if (response.message.contactMasked) {
+        push('info', 'Coordonnées masquées : elles ne seront visibles que lorsque vous serez tous les deux Gold ou Platinum.');
+      }
       setThread((current) => {
         if (!current) return current;
         if (current.messages.some((message) => message.id === response.message.id)) return current;
@@ -476,7 +480,7 @@ export function MessagesPage() {
                   return (
                     <div key={message.id}>
                       {newDay && <div className="message-day"><span>{dayLabel(message.createdAt)}</span></div>}
-                      <MessageBubble message={message} premium={premium} />
+                      <MessageBubble message={message} premium={premium} onUpgrade={() => setUpgrade('messaging')} />
                     </div>
                   );
                 })}
@@ -485,6 +489,18 @@ export function MessagesPage() {
 
               {thread.canMessage ? (
                 <form className="composer" onSubmit={send}>
+                  {!thread.contactsAllowed && containsContact(draft) && (
+                    <div className="composer-contact-warning" role="status">
+                      <LockKeyhole size={15} aria-hidden="true" />
+                      <span>
+                        Ce numéro ou cette adresse sera <strong>masqué</strong> : l’échange de coordonnées est réservé
+                        aux conversations où vous êtes <strong>tous les deux Gold ou Platinum</strong>.
+                        {!premium && (
+                          <> <button type="button" className="text-link" onClick={() => setUpgrade('messaging')}>Passer Gold</button></>
+                        )}
+                      </span>
+                    </div>
+                  )}
                   <textarea
                     ref={composerRef}
                     value={draft}
@@ -564,11 +580,17 @@ function lastSeen(value: string | null | undefined): string {
   return value ? `Vu ${timeAgo(value)}` : 'Récemment actif';
 }
 
-function MessageBubble({ message, premium }: { message: Message; premium: boolean }) {
+function MessageBubble({ message, premium, onUpgrade }: { message: Message; premium: boolean; onUpgrade: () => void }) {
   return (
     <div className={cx('message-row', message.mine ? 'mine' : 'theirs')}>
       <div className="message-bubble">
         <p>{message.body}</p>
+        {message.contactMasked && (
+          <button type="button" className="message-masked-note" onClick={onUpgrade}>
+            <LockKeyhole size={12} aria-hidden="true" />
+            Coordonnées visibles quand vous serez tous les deux Gold
+          </button>
+        )}
         <span className="message-meta">
           {formatTime(message.createdAt)}
           {message.mine && premium && (

@@ -172,7 +172,10 @@ export const api = {
     ),
 
   sendMessage: (conversationId: number, body: string) =>
-    request<{ message: Message }>(`/conversations/${conversationId}/messages`, { method: 'POST', body: { body } }),
+    request<{ message: Message; contactsAllowed?: boolean }>(`/conversations/${conversationId}/messages`, {
+      method: 'POST',
+      body: { body },
+    }),
 
   readConversation: (conversationId: number) =>
     request<{ ok: boolean }>(`/conversations/${conversationId}/read`, { method: 'POST' }),

@@ -114,6 +114,8 @@ export interface Message {
   createdAt: string;
   readAt: string | null;
   mine: boolean;
+  /** Des coordonnées ont été masquées (les deux membres ne sont pas Gold/Platinum). */
+  contactMasked?: boolean;
 }
 
 export interface Conversation {
@@ -135,6 +137,8 @@ export interface MessagesResponse {
   messages: Message[];
   /** Date du dernier de mes messages lu par l'autre membre (Gold/Platinum). */
   readUpTo?: string | null;
+  /** Vrai si les deux membres sont Gold/Platinum : coordonnées visibles. */
+  contactsAllowed?: boolean;
   other: Profile | null;
   matched: boolean;
   canMessage: boolean;

@@ -43,6 +43,7 @@ import {
   safeInternalLink,
   securityHeaders,
 } from './security.js';
+import { contactsAllowed, maskContacts } from './contacts.js';
 import adminRouter, { ensureDefaultAdmin } from './admin.js';
 import { seedIfEmpty } from './seed.js';
 import {
@@ -100,6 +101,7 @@ const PLANS = {
     localPrices: MOBILE_MONEY_PRICES.gold,
     features: [
       'Messagerie avec tous les profils',
+      'Échange de numéros et contacts avec les membres Gold',
       'Voir qui vous a liké',
       'Likes illimités et coups de cœur',
       'Filtres avancés',
@@ -319,6 +321,8 @@ async function getConversationPayload(convId, userId) {
   const otherRow = await getProfileRow(otherId);
   if (!otherRow) return null;
   const user = await getUserById(userId);
+  const otherUser = await getUserById(otherId);
+  const allowContacts = contactsAllowed(user, otherUser);
   const match = await findMatch(userId, otherId);
   const last = await db
     .prepare('SELECT * FROM messages WHERE conversation_id = ? ORDER BY created_at DESC LIMIT 1')
@@ -332,7 +336,13 @@ async function getConversationPayload(convId, userId) {
     lastMessageAt: conv.last_message_at,
     other: await profileWithMeta(otherRow, userId),
     lastMessage: last
-      ? { id: last.id, senderId: last.sender_id, body: last.body, createdAt: last.created_at, readAt: last.read_at }
+      ? {
+        id: last.id,
+        senderId: last.sender_id,
+        body: allowContacts ? last.body : maskContacts(last.body).text,
+        createdAt: last.created_at,
+        readAt: last.read_at,
+      }
       : null,
     unreadCount: unread,
     matched: !!match,
@@ -340,11 +350,15 @@ async function getConversationPayload(convId, userId) {
   };
 }
 
-function serializeMessage(row, userId) {
+// Les coordonnées (téléphone, e-mail, liens WhatsApp/Telegram…) ne sont
+// visibles que si les deux membres ont une formule Gold ou Platinum active.
+function serializeMessage(row, userId, allowContacts = false) {
+  const { text, masked } = allowContacts ? { text: row.body, masked: false } : maskContacts(row.body);
   return {
     id: row.id,
     senderId: row.sender_id,
-    body: row.body,
+    body: text,
+    contactMasked: masked,
     createdAt: row.created_at,
     readAt: row.read_at,
     mine: row.sender_id === userId,
@@ -908,6 +922,7 @@ app.get('/api/conversations/:id/messages', authRequired, h(async (req, res) => {
   const other = await getProfileRow(otherId);
   const match = await findMatch(req.userId, otherId);
   const me = await normalizePlan(await getUserById(req.userId));
+  const allowContacts = contactsAllowed(me, await getUserById(otherId));
   // Accusés de lecture (Gold/Platinum) : date du dernier de mes messages lu par l'autre membre.
   const readRow = me.plan !== 'free'
     ? await db
@@ -915,7 +930,8 @@ app.get('/api/conversations/:id/messages', authRequired, h(async (req, res) => {
       .get(convId, req.userId)
     : null;
   res.json({
-    messages: rows.map((m) => serializeMessage(m, req.userId)),
+    messages: rows.map((m) => serializeMessage(m, req.userId, allowContacts)),
+    contactsAllowed: allowContacts,
     readUpTo: readRow?.at || null,
     other: other ? await profileWithMeta(other, req.userId) : null,
     matched: !!match,
@@ -957,10 +973,12 @@ app.post('/api/conversations/:id/messages', authRequired, limitMessages, h(async
 
   if (await wantsNotifications(otherId, 'messages')) {
     const sender = await getProfileRow(req.userId);
-    await notify(otherId, 'message', `Nouveau message de ${sender.first_name}`, `« ${body.slice(0, 90)}${body.length > 90 ? '…' : ''} »`, `/messages/${convId}`);
+    const preview = contactsAllowed(me, otherAccount) ? body : maskContacts(body).text;
+    await notify(otherId, 'message', `Nouveau message de ${sender.first_name}`, `« ${preview.slice(0, 90)}${preview.length > 90 ? '…' : ''} »`, `/messages/${convId}`);
   }
 
-  res.status(201).json({ message: serializeMessage(messageRow, req.userId) });
+  const allowContacts = contactsAllowed(me, otherAccount);
+  res.status(201).json({ message: serializeMessage(messageRow, req.userId, allowContacts), contactsAllowed: allowContacts });
 
   const otherUser = await getUserById(otherId);
   if (otherUser?.email?.endsWith('@sankofa.demo')) {
