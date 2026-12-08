@@ -1,11 +1,15 @@
 node_modules
 dist
+.vercel
 data
 server/uploads/*
 !server/uploads/.gitkeep
+# Pièces d'identité KYC : données sensibles, jamais versionnées.
+server/kyc-files/
 .DS_Store
 *.log
 .env
 .env.local
 .env.*.local
 !.env.example
+.vercel

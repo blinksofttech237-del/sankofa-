@@ -1,0 +1,35 @@
+services:
+  - type: web
+    name: sankofa
+    runtime: node
+    plan: free
+    region: frankfurt
+    buildCommand: npm ci --include=dev && npm run build
+    startCommand: npm start
+    healthCheckPath: /api/health
+    autoDeploy: true
+    envVars:
+      - key: NODE_VERSION
+        value: "22"
+      - key: NODE_ENV
+        value: production
+      - key: DATABASE_URL
+        sync: false
+      - key: AUTH_SECRET
+        generateValue: true
+      - key: ADMIN_EMAIL
+        value: admin@sankofa.app
+      - key: ADMIN_PASSWORD
+        sync: false
+      - key: SEBPAY_PUBLIC_KEY
+        sync: false
+      - key: SEBPAY_SECRET_KEY
+        sync: false
+      - key: SEBPAY_API_BASE
+        value: https://newapi.sebpay.bj/api/v1
+      - key: PUBLIC_APP_URL
+        sync: false
+      - key: SEBPAY_CALLBACK_URL
+        sync: false
+      - key: PGPOOL_MAX
+        value: "12"

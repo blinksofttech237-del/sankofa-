@@ -19,7 +19,8 @@ import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
 import { api, ApiError } from '../lib/api';
 import type { AppConfig, RegisterPayload } from '../lib/types';
-import { ageFromBirthdate, cx, defaultAvatar, defaultAvatarGallery } from '../lib/utils';
+import { ageFromBirthdate, cx, defaultAvatar, defaultAvatarGallery, passwordIssue } from '../lib/utils';
+import { PasswordStrength } from '../components/PasswordStrength';
 
 const steps = [
   { key: 'compte', label: 'Compte', icon: CircleUserRound },
@@ -157,7 +158,8 @@ export function RegisterPage() {
     if (index === 0) {
       if (form.firstName.trim().length < 2) return 'Indiquez un prénom d’au moins 2 caractères.';
       if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(form.email.trim())) return 'Adresse e-mail invalide.';
-      if (form.password.length < 8) return 'Le mot de passe doit contenir au moins 8 caractères.';
+      const pwIssue = passwordIssue(form.password);
+      if (pwIssue) return `Mot de passe : ${pwIssue.toLowerCase()}`;
       if (form.password !== form.confirm) return 'Les deux mots de passe ne correspondent pas.';
     }
     if (index === 1) {
@@ -337,9 +339,12 @@ export function RegisterPage() {
                         type="password"
                         value={form.password}
                         onChange={(event) => set('password', event.target.value)}
-                        placeholder="8 caractères minimum"
+                        placeholder="8 caractères, une lettre et un chiffre"
                         autoComplete="new-password"
+                        aria-describedby="register-pw-strength"
+                        maxLength={72}
                       />
+                      <PasswordStrength password={form.password} id="register-pw-strength" />
                     </label>
                     <label className="field">
                       <span>Confirmer le mot de passe</span>
@@ -650,8 +655,8 @@ export function RegisterPage() {
                       <input type="checkbox" checked={agree} onChange={(event) => setAgree(event.target.checked)} />
                       <span>
                         J’accepte la <Link to="/securite">charte de la communauté</Link> et je certifie avoir 18 ans
-                        ou plus. Je comprends que Sankofa est une démonstration et qu’aucun paiement réel n’est
-                        effectué.
+                        ou plus. Je comprends que Sankofa est une démonstration : les profils sont fictifs et les
+                        abonnements sont réglés par Mobile Money via SebPay.
                       </span>
                     </label>
                   </div>

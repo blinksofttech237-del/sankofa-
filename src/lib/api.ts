@@ -15,6 +15,8 @@ import type {
   ProfileDetailResponse,
   ProfileListResponse,
   RegisterPayload,
+  SebpayCheckoutResponse,
+  SebpayConfirmResponse,
   Message,
   MeetInfo,
 } from './types';
@@ -71,11 +73,24 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
   if (options.body !== undefined) headers['Content-Type'] = 'application/json';
   const token = tokenStore.get();
   if (options.auth !== false && token) headers.Authorization = `Bearer ${token}`;
-  const response = await fetch(`${API_BASE}${path}`, {
-    method: options.method ?? 'GET',
-    headers,
-    body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
-  });
+  let response: Response;
+  try {
+    response = await fetch(`${API_BASE}${path}`, {
+      method: options.method ?? 'GET',
+      headers,
+      credentials: 'same-origin',
+      body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+    });
+  } catch {
+    // Réseau coupé, serveur injoignable : message clair plutôt que « Failed to fetch ».
+    throw new ApiError(
+      navigator.onLine === false
+        ? 'Vous semblez hors ligne. Vérifiez votre connexion internet.'
+        : 'Le serveur est momentanément injoignable. Réessayez dans un instant.',
+      0,
+      'NETWORK',
+    );
+  }
 
   let data: unknown = null;
   if (response.status !== 204) {
@@ -84,6 +99,9 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
 
   if (!response.ok) {
     const payload = (data ?? {}) as { error?: string; code?: string; field?: string };
+    if (!payload.error && response.status === 413) payload.error = 'Le fichier envoyé est trop volumineux.';
+    if (!payload.error && response.status === 429) payload.error = 'Trop de requêtes. Patientez un instant.';
+    if (!payload.error && response.status >= 500) payload.error = 'Le service est momentanément indisponible.';
     if (response.status === 401 && !path.startsWith('/auth/login') && !path.startsWith('/auth/register')) {
       tokenStore.clear();
       window.dispatchEvent(new Event('sankofa:unauthorized'));
@@ -115,6 +133,9 @@ export const api = {
     request<AuthResponse>('/auth/register', { method: 'POST', body: payload, auth: false }),
 
   me: () => request<MeResponse>('/auth/me'),
+
+  logout: (everywhere = false) =>
+    request<{ ok: boolean }>('/auth/logout', { method: 'POST', body: { everywhere } }),
 
   profiles: (filters: ProfileFilters = {}) => {
     const params = new URLSearchParams();
@@ -172,11 +193,14 @@ export const api = {
 
   billing: () => request<BillingResponse>('/billing'),
 
-  checkout: (plan: 'gold' | 'platinum', months: number) =>
-    request<MeResponse & { ok: boolean }>('/billing/checkout', { method: 'POST', body: { plan, months } }),
+  startSebpayCheckout: (payload: { plan: 'gold' | 'platinum'; country: string }) =>
+    request<SebpayCheckoutResponse>('/billing/sebpay/checkout', { method: 'POST', body: payload }),
 
-  setAutoRenew: (autoRenew: boolean) =>
-    request<{ ok: boolean }>('/billing/auto-renew', { method: 'POST', body: { autoRenew } }),
+  confirmSebpayPayment: (checkoutSessionId: string) =>
+    request<SebpayConfirmResponse>('/billing/sebpay/confirm', {
+      method: 'POST',
+      body: { checkoutSessionId },
+    }),
 
   downgrade: () => request<MeResponse & { ok: boolean }>('/billing/downgrade', { method: 'POST' }),
 
@@ -186,14 +210,17 @@ export const api = {
   setAvatar: (avatar: string) =>
     request<{ avatar: string; photos: string[] }>('/me/avatar', { method: 'POST', body: { avatar } }),
 
-  uploadPhoto: (dataUrl: string) =>
-    request<{ photos: string[]; avatar: string }>('/me/photos', { method: 'POST', body: { dataUrl } }),
+  uploadPhoto: (dataUrl: string, replace?: string) =>
+    request<{ photos: string[]; avatar: string }>('/me/photos', {
+      method: 'POST',
+      body: replace ? { dataUrl, replace } : { dataUrl },
+    }),
 
   deletePhoto: (url: string) =>
     request<{ photos: string[]; avatar: string }>('/me/photos', { method: 'DELETE', body: { url } }),
 
   changePassword: (currentPassword: string, newPassword: string) =>
-    request<{ ok: boolean }>('/me/password', {
+    request<{ ok: boolean; token?: string }>('/me/password', {
       method: 'PUT',
       body: { currentPassword, newPassword },
     }),
@@ -227,5 +254,5 @@ export const api = {
 
   kycFile: (kind: 'front' | 'back' | 'selfie') => authBlob(`/me/kyc/file/${kind}`),
 
-  deleteAccount: () => request<{ ok: boolean }>('/me', { method: 'DELETE' }),
+  deleteAccount: (password: string) => request<{ ok: boolean }>('/me', { method: 'DELETE', body: { password } }),
 };

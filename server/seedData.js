@@ -51,6 +51,7 @@ export const GENDERS = ['Femme', 'Homme', 'Non-binaire'];
 export const SEEKING = ['Femmes', 'Hommes', 'Tout le monde'];
 
 const photo = (slug) => `/photos/people/${slug}.jpg`;
+const gallery = (slug) => [photo(slug), photo(`${slug}-2`), photo(`${slug}-3`)];
 
 function person(first, age, city, country, originCountry, profession, headline, bio, interests, languages, opts = {}) {
   const gender = opts.gender ?? 'Femme';
@@ -78,7 +79,7 @@ function person(first, age, city, country, originCountry, profession, headline, 
     online: !!opts.online,
     lastActiveMinutes: opts.online ? 0 : opts.minutes ?? 60 * 24,
     avatarSeed: opts.seed,
-    photos: opts.photos ? [photo(opts.photos)] : null,
+    photos: opts.photos ? gallery(opts.photos) : null,
   };
 }
 

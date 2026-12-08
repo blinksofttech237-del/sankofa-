@@ -1,5 +1,5 @@
 import type { ReactNode } from 'react';
-import { BadgeCheck, Crown, LockKeyhole } from 'lucide-react';
+import { BadgeCheck, Crown, LockKeyhole, ShieldCheck } from 'lucide-react';
 import { cx } from '../lib/utils';
 
 export function VerifiedBadge({ compact = false }: { compact?: boolean }) {
@@ -7,6 +7,18 @@ export function VerifiedBadge({ compact = false }: { compact?: boolean }) {
     <span className={cx('verified-badge', compact && 'verified-compact')} title="Profil vérifié">
       <BadgeCheck size={compact ? 14 : 16} />
       {!compact && <span>Vérifié</span>}
+    </span>
+  );
+}
+
+export function KycVerifiedBadge({ compact = false }: { compact?: boolean }) {
+  return (
+    <span
+      className={cx('kyc-badge', compact && 'kyc-badge-compact')}
+      title="Identité vérifiée — dossier KYC validé"
+    >
+      <ShieldCheck size={compact ? 13 : 16} />
+      {compact ? <span>Vérifié</span> : <span>Identité vérifiée</span>}
     </span>
   );
 }

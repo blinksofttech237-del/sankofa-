@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { CalendarCheck, Check, Dices, HeartHandshake, RefreshCw, Send, ShieldCheck } from 'lucide-react';
 import { adminApi, type AdminMeet, type Pagination } from './api';
+import { useCan } from './AdminAuthContext';
 import {
   EmptyState,
   Loading,
@@ -44,6 +45,7 @@ export function MeetsPage() {
   const [error, setError] = useState('');
   const [selected, setSelected] = useState<AdminMeet | null>(null);
   const [drawOpen, setDrawOpen] = useState(false);
+  const can = useCan();
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -77,9 +79,11 @@ export function MeetsPage() {
           <strong>{candidates} couple{candidates === 1 ? '' : 's'} en attente de tirage · {funded} rencontre{funded === 1 ? '' : 's'} financée{funded === 1 ? '' : 's'}</strong>
           <p>Les couples qui confirment une rencontre participent au tirage. Les couples sélectionnés voient leur rencontre entièrement financée par la plateforme.</p>
         </div>
-        <button type="button" className="adm-btn adm-btn-primary" onClick={() => setDrawOpen(true)} disabled={candidates === 0}>
-          <Dices size={16} /> Lancer le tirage
-        </button>
+        {can('meets.draw') && (
+          <button type="button" className="adm-btn adm-btn-primary" onClick={() => setDrawOpen(true)} disabled={candidates === 0}>
+            <Dices size={16} /> Lancer le tirage
+          </button>
+        )}
       </div>
 
       <div className="adm-toolbar">

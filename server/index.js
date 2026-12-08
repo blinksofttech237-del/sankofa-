@@ -23,6 +23,7 @@ import {
   likesRemaining,
   likesYouRows,
   mapProfile,
+  mapPublicProfile,
   otherParticipant,
   parseJSON,
   publicUser,
@@ -30,8 +31,31 @@ import {
   unreadCounts,
 } from './db.js';
 import { authRequired, createToken, hashPassword, verifyPassword } from './auth.js';
+import {
+  corsOptions,
+  decodeImageDataUrl,
+  hit,
+  isLimited,
+  isSafeHttpsUrl,
+  passwordProblem,
+  rateLimit,
+  resetLimit,
+  safeInternalLink,
+  securityHeaders,
+} from './security.js';
 import adminRouter, { ensureDefaultAdmin } from './admin.js';
 import { seedIfEmpty } from './seed.js';
+import {
+  MOBILE_MONEY_PRICES,
+  SebpayError,
+  createCheckoutSession,
+  getCheckoutSession,
+  mobileMoneyCountry,
+  mobileMoneyOptions,
+  mobileMoneyPrice,
+  sebpayConfigured,
+  verifyWebhookSignature,
+} from './sebpay.js';
 import {
   COUNTRIES,
   GENDERS,
@@ -73,6 +97,7 @@ const PLANS = {
     prices: {
       1: { total: 2, perMonth: 2 },
     },
+    localPrices: MOBILE_MONEY_PRICES.gold,
     features: [
       'Messagerie avec tous les profils',
       'Voir qui vous a liké',
@@ -90,6 +115,7 @@ const PLANS = {
     prices: {
       1: { total: 3, perMonth: 3 },
     },
+    localPrices: MOBILE_MONEY_PRICES.platinum,
     features: [
       'Tout ce que Gold inclut',
       'Mode incognito',
@@ -102,14 +128,32 @@ const PLANS = {
 
 const app = express();
 app.disable('x-powered-by');
-app.use(cors());
-app.use(express.json({ limit: '10mb' }));
+app.set('trust proxy', 1);
+app.use(securityHeaders);
+app.use('/api', cors(corsOptions()));
+
+// Taille de corps adaptée à chaque route : les pièces d'identité (3 images) et
+// les photos sont volumineuses, tout le reste tient largement dans 100 Ko.
+const jsonParser = (limit) =>
+  express.json({
+    limit,
+    verify: (req, res, buf) => {
+      // Conserver le corps brut : la signature SebPay porte sur les octets reçus.
+      if (req.originalUrl.startsWith('/api/payments/')) req.rawBody = Buffer.from(buf);
+    },
+  });
+const parseKyc = jsonParser('34mb');
+const parsePhoto = jsonParser('9mb');
+const parseDefault = jsonParser('100kb');
 app.use((req, res, next) => {
-  res.setHeader('X-Content-Type-Options', 'nosniff');
-  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
-  next();
+  if (req.path === '/api/me/kyc') return parseKyc(req, res, next);
+  if (req.path === '/api/me/photos') return parsePhoto(req, res, next);
+  return parseDefault(req, res, next);
 });
 app.use('/uploads', express.static(UPLOAD_DIR, { fallthrough: true, maxAge: '7d' }));
+// Les avatars générés au seed sont écrits dans public/avatars à l'exécution ;
+// on les sert aussi hors du build Vite pour qu'ils restent disponibles en production.
+app.use('/avatars', express.static(path.resolve(__dirname, '../public/avatars'), { fallthrough: true, maxAge: '7d' }));
 
 const h = (fn) => (req, res, next) => {
   Promise.resolve(fn(req, res, next)).catch((err) => {
@@ -124,8 +168,28 @@ const clean = (value, max = 200) => (typeof value === 'string' ? value.trim().sl
 const isEmail = (value) => /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(String(value || ''));
 const asBool = (value) => value === true || value === 1 || value === '1';
 
+const MAX_PROFILE_PHOTOS = 3;
+const ISO_DATE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z$/;
+
+const limitRegister = rateLimit({ scope: 'register', max: 6, windowMs: 60 * 60 * 1000, message: 'Trop d’inscriptions depuis cette connexion. Réessayez plus tard.' });
+const limitMessages = rateLimit({ scope: 'messages', max: 40, windowMs: 60 * 1000, by: 'user', message: 'Vous envoyez des messages trop rapidement. Patientez quelques secondes.' });
+const limitLikes = rateLimit({ scope: 'likes', max: 120, windowMs: 60 * 1000, by: 'user' });
+const limitReports = rateLimit({ scope: 'reports', max: 10, windowMs: 60 * 60 * 1000, by: 'user', message: 'Vous avez envoyé beaucoup de signalements. Notre équipe les examine.' });
+const limitUploads = rateLimit({ scope: 'uploads', max: 30, windowMs: 60 * 60 * 1000, by: 'user', message: 'Trop d’envois d’images. Réessayez dans un moment.' });
+const limitKyc = rateLimit({ scope: 'kyc', max: 6, windowMs: 60 * 60 * 1000, by: 'user', message: 'Trop de tentatives de vérification. Réessayez dans une heure.' });
+const limitCheckout = rateLimit({ scope: 'checkout', max: 12, windowMs: 10 * 60 * 1000, by: 'user' });
+const limitSensitive = rateLimit({ scope: 'sensitive', max: 10, windowMs: 15 * 60 * 1000, by: 'user', message: 'Trop de tentatives. Réessayez dans quelques minutes.' });
+const limitMeets = rateLimit({ scope: 'meets', max: 20, windowMs: 60 * 60 * 1000, by: 'user' });
+const STORED_PHOTO_PATH = /^\/api\/photos\/([0-9a-f-]{36})$/;
+
 function allowedAvatar(value, gender) {
-  if (typeof value === 'string' && (/^\/avatars\/[a-zA-Z0-9._-]+\.svg$/.test(value) || /^\/uploads\/[a-zA-Z0-9._-]+\.(png|jpe?g|webp)$/.test(value) || /^\/photos\/(people|stories)\/[a-zA-Z0-9._-]+\.jpg$/.test(value))) {
+  if (
+    typeof value === 'string'
+    && (/^\/avatars\/[a-zA-Z0-9._-]+\.svg$/.test(value)
+      || /^\/uploads\/[a-zA-Z0-9._-]+\.(png|jpe?g|webp)$/.test(value)
+      || /^\/photos\/(people|stories)\/[a-zA-Z0-9._-]+\.jpg$/.test(value)
+      || STORED_PHOTO_PATH.test(value))
+  ) {
     return value;
   }
   const letter = gender === 'Homme' ? 'h' : gender === 'Non-binaire' ? 'n' : 'f';
@@ -137,41 +201,10 @@ async function normalizePlan(user) {
   if (user.plan === 'free' || !user.plan_expires) return user;
   if (new Date(user.plan_expires).getTime() >= Date.now()) return user;
 
-  // Sans portefeuille, le renouvellement est un débit automatique simulé sur la carte enregistrée.
-  const plan = PLANS[user.plan];
-  const months = user.plan_months || 1;
-  const perMonth = plan?.prices?.[1]?.perMonth;
-  if (!user.auto_renew || !plan || !perMonth) {
-    await db
-      .prepare("UPDATE users SET plan = 'free', plan_expires = NULL, plan_months = NULL, auto_renew = 0 WHERE id = ?")
-      .run(user.id);
-    return getUserById(user.id);
-  }
-
-  const amount = perMonth * months;
-  const base = new Date(Math.max(new Date(user.plan_expires).getTime(), Date.now()));
-  const expires = new Date(base);
-  expires.setMonth(expires.getMonth() + months);
-  await transaction(async (tx) => {
-    await tx.run('UPDATE users SET plan_expires = ?, auto_renew = 1 WHERE id = ?', expires.toISOString(), user.id);
-    await tx.run(
-      'INSERT INTO billing (user_id, plan, months, amount, currency, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
-      user.id,
-      user.plan,
-      months,
-      amount,
-      'USD',
-      'paid',
-      isoNow(),
-    );
-  });
-  await notify(
-    user.id,
-    'system',
-    `Abonnement ${plan.name} renouvelé`,
-    `Débit automatique simulé de ${amount.toLocaleString('fr-FR')} $ — formule ${plan.name} reconduite pour ${months} mois.`,
-    '/parametres?tab=abonnement',
-  );
+  // Sans renouvellement récurrent, la formule expire simplement à sa date.
+  await db
+    .prepare("UPDATE users SET plan = 'free', plan_months = NULL, plan_expires = NULL, auto_renew = 0, incognito = 0 WHERE id = ?")
+    .run(user.id);
   return getUserById(user.id);
 }
 
@@ -179,7 +212,8 @@ function planInfo(user) {
   return {
     plan: user.plan,
     planExpires: user.plan_expires,
-    autoRenew: !!user.auto_renew,
+    // Le paiement Mobile Money est un achat ponctuel : aucun débit automatique.
+    autoRenew: false,
   };
 }
 
@@ -217,7 +251,7 @@ async function dbMatches(userId) {
 
 async function profileWithMeta(row, viewerId) {
   const viewer = mapProfile(await getProfileRow(viewerId));
-  const profile = mapProfile(row);
+  const profile = viewerId === row?.user_id ? mapProfile(row) : mapPublicProfile(row);
   if (!profile) return null;
   const liked = await db.prepare('SELECT kind FROM likes WHERE from_user = ? AND to_user = ?').get(viewerId, profile.id);
   const passed = await db.prepare('SELECT 1 AS x FROM passes WHERE from_user = ? AND to_user = ?').get(viewerId, profile.id);
@@ -244,7 +278,7 @@ async function profileWithMeta(row, viewerId) {
 function notify(userId, type, title, body, link = '/') {
   return db.prepare(
     'INSERT INTO notifications (user_id, type, title, body, link, read_at, created_at) VALUES (?, ?, ?, ?, ?, NULL, ?)',
-  ).run(userId, type, title, body, link, isoNow());
+  ).run(userId, type, title, body, safeInternalLink(link), isoNow());
 }
 
 async function wantsNotifications(userId, key) {
@@ -342,11 +376,12 @@ app.get('/api/config', (req, res) => {
     seeking: SEEKING,
     goals: RELATIONSHIP_GOALS,
     plans: PLANS,
+    payment: mobileMoneyOptions(),
     dailyLikeLimit: DAILY_LIKE_LIMIT,
   });
 });
 
-app.post('/api/auth/register', h(async (req, res) => {
+app.post('/api/auth/register', limitRegister, h(async (req, res) => {
   const b = req.body || {};
   const firstName = clean(b.firstName, 40);
   const email = clean(b.email, 160).toLowerCase();
@@ -360,19 +395,24 @@ app.post('/api/auth/register', h(async (req, res) => {
 
   if (firstName.length < 2) return res.status(400).json({ error: 'Indiquez un prénom d’au moins 2 caractères.', field: 'firstName' });
   if (!isEmail(email)) return res.status(400).json({ error: 'Adresse e-mail invalide.', field: 'email' });
-  if (password.length < 8 || password.length > 72) return res.status(400).json({ error: 'Le mot de passe doit contenir entre 8 et 72 caractères.', field: 'password' });
+  const weak = passwordProblem(password, { email });
+  if (weak) return res.status(400).json({ error: weak, field: 'password' });
   if (!gender) return res.status(400).json({ error: 'Sélectionnez votre genre.', field: 'gender' });
   if (!seeking) return res.status(400).json({ error: 'Indiquez qui vous recherchez.', field: 'seeking' });
   if (!country) return res.status(400).json({ error: 'Sélectionnez un pays.', field: 'country' });
   if (city.length < 2) return res.status(400).json({ error: 'Indiquez votre ville.', field: 'city' });
-  if (Number.isNaN(birth.getTime())) return res.status(400).json({ error: 'Date de naissance invalide.', field: 'birthdate' });
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(birthdate) || Number.isNaN(birth.getTime())) {
+    return res.status(400).json({ error: 'Date de naissance invalide.', field: 'birthdate' });
+  }
   const now = new Date();
   let age = now.getFullYear() - birth.getFullYear();
   const md = now.getMonth() - birth.getMonth();
   if (md < 0 || (md === 0 && now.getDate() < birth.getDate())) age -= 1;
   if (age < 18) return res.status(400).json({ error: 'Vous devez avoir au moins 18 ans.', field: 'birthdate' });
   if (age > 95) return res.status(400).json({ error: 'Date de naissance invalide.', field: 'birthdate' });
-  if (await getUserByEmail(email)) return res.status(409).json({ error: 'Un compte existe déjà avec cette adresse.', field: 'email' });
+  if (await getUserByEmail(email)) {
+    return res.status(409).json({ error: 'Un compte existe déjà avec cette adresse. Connectez-vous plutôt.', field: 'email', code: 'EMAIL_TAKEN' });
+  }
 
   const interests = Array.isArray(b.interests) ? b.interests.filter((i) => INTERESTS.includes(i)).slice(0, 10) : [];
   const languages = Array.isArray(b.languages) ? b.languages.filter((l) => LANGUAGES.includes(l)).slice(0, 6) : ['Français'];
@@ -390,7 +430,7 @@ app.post('/api/auth/register', h(async (req, res) => {
     userId = await transaction(async (tx) => {
       const inserted = await tx.run(
         `INSERT INTO users (email, password_hash, plan, auto_renew, notif_prefs, created_at, last_seen)
-         VALUES (?, ?, 'free', 1, ?, ?, ?) RETURNING id`,
+         VALUES (?, ?, 'free', 0, ?, ?, ?) RETURNING id`,
         email,
         passwordHash,
         JSON.stringify({ matches: true, messages: true, likes: true, newsletter: false }),
@@ -438,41 +478,58 @@ app.post('/api/auth/register', h(async (req, res) => {
     });
   } catch (err) {
     if (err.code === '23505' || String(err.message).includes('duplicate key')) {
-      return res.status(409).json({ error: 'Un compte existe déjà avec cette adresse.' });
+      return res.status(409).json({ error: 'Un compte existe déjà avec cette adresse. Connectez-vous plutôt.', field: 'email', code: 'EMAIL_TAKEN' });
     }
     throw err;
   }
 
   await notify(userId, 'system', 'Bienvenue sur Sankofa', 'Votre profil est prêt. Complétez-le et commencez à découvrir des profils qui vous ressemblent.', '/decouvrir');
-  const token = createToken(userId);
+  const token = createToken(userId, 0);
   return res.status(201).json({ token, ...(await mePayload(userId)) });
 }));
 
-const loginAttempts = new Map();
+const LOGIN_WINDOW = 15 * 60 * 1000;
 app.post('/api/auth/login', h(async (req, res) => {
   const email = clean(req.body?.email, 160).toLowerCase();
   const password = typeof req.body?.password === 'string' ? req.body.password : '';
   if (!isEmail(email) || !password) return res.status(400).json({ error: 'E-mail ou mot de passe manquant.' });
 
-  const key = `${req.ip}:${email}`;
-  const now = Date.now();
-  const attempts = (loginAttempts.get(key) || []).filter((t) => now - t < 10 * 60 * 1000);
-  if (attempts.length >= 15) return res.status(429).json({ error: 'Trop de tentatives. Réessayez dans quelques minutes.' });
+  // Deux compteurs : par compte visé (bourrage ciblé) et par IP (pulvérisation).
+  const accountKey = `login:acct:${email}`;
+  const ipKey = `login:ip:${req.ip || 'unknown'}`;
+  if (isLimited(accountKey, 8) || isLimited(ipKey, 40)) {
+    res.setHeader('Retry-After', '900');
+    return res.status(429).json({
+      error: 'Trop de tentatives de connexion. Pour votre sécurité, réessayez dans 15 minutes.',
+      code: 'RATE_LIMITED',
+    });
+  }
 
   const user = await getUserByEmail(email);
-  if (!user || !verifyPassword(password, user.password_hash)) {
-    attempts.push(now);
-    loginAttempts.set(key, attempts);
+  if (!verifyPassword(password, user?.password_hash) || !user) {
+    hit(accountKey, 8, LOGIN_WINDOW);
+    hit(ipKey, 40, LOGIN_WINDOW);
     return res.status(401).json({ error: 'E-mail ou mot de passe incorrect.' });
   }
   if (user.suspended_at) {
-    return res.status(403).json({ error: 'Votre compte est suspendu. Contactez le support Sankofa.' });
+    return res.status(403).json({ error: 'Votre compte est suspendu. Contactez le support Sankofa.', code: 'SUSPENDED' });
   }
-  loginAttempts.delete(key);
-  await db.prepare('UPDATE users SET last_seen = ? WHERE id = ?').run(isoNow(), user.id);
-  await db.prepare('UPDATE profiles SET online = 1, last_active = ? WHERE user_id = ?').run(isoNow(), user.id);
-  const token = createToken(user.id);
+  resetLimit(accountKey);
+  const now = isoNow();
+  await db.prepare('UPDATE users SET last_seen = ? WHERE id = ?').run(now, user.id);
+  await db.prepare('UPDATE profiles SET online = 1, last_active = ? WHERE user_id = ?').run(now, user.id);
+  const token = createToken(user.id, user.session_version);
   res.json({ token, ...(await mePayload(user.id)) });
+}));
+
+// Déconnexion : marque le membre hors ligne. Avec `everywhere`, toutes les
+// sessions ouvertes (autres appareils compris) sont révoquées.
+app.post('/api/auth/logout', authRequired, h(async (req, res) => {
+  if (req.body?.everywhere === true) {
+    await db.prepare('UPDATE users SET session_version = session_version + 1 WHERE id = ?').run(req.userId);
+  }
+  await db.prepare('UPDATE profiles SET online = 0 WHERE user_id = ?').run(req.userId);
+  res.json({ ok: true });
 }));
 
 app.get('/api/auth/me', authRequired, h(async (req, res) => {
@@ -517,11 +574,11 @@ app.get('/api/profiles', authRequired, h(async (req, res) => {
     .prepare(
       `SELECT p.*, u.plan, u.plan_expires, u.auto_renew, u.incognito, u.notif_prefs, u.email, u.created_at AS user_created_at
        FROM profiles p JOIN users u ON u.id = p.user_id
-       WHERE p.user_id != ?`,
+       WHERE p.user_id != ? AND u.suspended_at IS NULL`,
     )
     .all(viewerId);
 
-  const search = String(q).trim().toLowerCase();
+  const search = String(q).trim().toLowerCase().slice(0, 80);
   const searchNorm = search.normalize('NFD').replace(/[\u0300-\u036f]/g, '');
   const wantGender =
     gender === 'Tout le monde' || gender === 'toutes' || gender === ''
@@ -564,7 +621,7 @@ app.get('/api/profiles', authRequired, h(async (req, res) => {
       return true;
     })
     .map((row) => {
-      const profile = mapProfile(row);
+      const profile = mapPublicProfile(row);
       const score = compatibility(viewer, profile);
       return {
         ...profile,
@@ -599,18 +656,19 @@ app.get('/api/profiles', authRequired, h(async (req, res) => {
 
 app.get('/api/profiles/:id', authRequired, h(async (req, res) => {
   const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id <= 0) return res.status(404).json({ error: 'Profil introuvable.' });
   const row = await getProfileRow(id);
-  if (!row) return res.status(404).json({ error: 'Profil introuvable.' });
+  if (!row || (row.suspended_at && id !== req.userId)) return res.status(404).json({ error: 'Profil introuvable.' });
   if (await areBlocked(req.userId, id)) return res.status(404).json({ error: 'Profil introuvable.' });
   res.json({ profile: await profileWithMeta(row, req.userId) });
 }));
 
-app.post('/api/profiles/:id/like', authRequired, h(async (req, res) => {
+app.post('/api/profiles/:id/like', authRequired, limitLikes, h(async (req, res) => {
   const targetId = Number(req.params.id);
   const kind = req.body?.kind === 'super' ? 'super' : 'like';
   const me = await normalizePlan(await getUserById(req.userId));
-  const target = await getUserById(targetId);
-  if (!target || targetId === req.userId) return res.status(404).json({ error: 'Profil introuvable.' });
+  const target = Number.isInteger(targetId) ? await getUserById(targetId) : null;
+  if (!target || target.suspended_at || targetId === req.userId) return res.status(404).json({ error: 'Profil introuvable.' });
   if (await areBlocked(req.userId, targetId)) return res.status(404).json({ error: 'Profil introuvable.' });
   if (kind === 'super' && me.plan === 'free') {
     return res.status(403).json({ error: 'Les coups de cœur sont réservés aux membres Gold et Platinum.', code: 'PREMIUM_REQUIRED' });
@@ -629,7 +687,7 @@ app.post('/api/profiles/:id/like', authRequired, h(async (req, res) => {
   if (existing) {
     await db.prepare('UPDATE likes SET kind = ? WHERE from_user = ? AND to_user = ?').run(kind, req.userId, targetId);
   } else {
-    await db.prepare('INSERT INTO likes (from_user, to_user, kind, created_at) VALUES (?, ?, ?, ?)').run(
+    await db.prepare('INSERT INTO likes (from_user, to_user, kind, created_at) VALUES (?, ?, ?, ?) ON CONFLICT (from_user, to_user) DO NOTHING').run(
       req.userId,
       targetId,
       kind,
@@ -647,8 +705,13 @@ app.post('/api/profiles/:id/like', authRequired, h(async (req, res) => {
     const [a, b] = req.userId < targetId ? [req.userId, targetId] : [targetId, req.userId];
     const match = await db.prepare('SELECT * FROM matches WHERE user_a = ? AND user_b = ?').get(a, b);
     if (!match) {
-      await db.prepare('INSERT INTO matches (user_a, user_b, created_at) VALUES (?, ?, ?)').run(a, b, isoNow());
-      matchedNow = true;
+      // ON CONFLICT : deux likes simultanés ne créent qu'un seul match.
+      const created = await db
+        .prepare('INSERT INTO matches (user_a, user_b, created_at) VALUES (?, ?, ?) ON CONFLICT (user_a, user_b) DO NOTHING')
+        .run(a, b, isoNow());
+      matchedNow = created.changes > 0;
+    }
+    if (matchedNow) {
       const meProfile = await getProfileRow(req.userId);
       const targetProfile = await getProfileRow(targetId);
       await notify(req.userId, 'match', `Nouveau match avec ${targetProfile.first_name}`, 'Vous vous êtes plu mutuellement. Lancez la conversation.', '/matchs');
@@ -657,13 +720,16 @@ app.post('/api/profiles/:id/like', authRequired, h(async (req, res) => {
     const conv = await findConversation(req.userId, targetId);
     if (!conv) {
       const result = await db
-        .prepare('INSERT INTO conversations (user_a, user_b, created_at, last_message_at) VALUES (?, ?, ?, NULL) RETURNING id')
+        .prepare(
+          `INSERT INTO conversations (user_a, user_b, created_at, last_message_at) VALUES (?, ?, ?, NULL)
+           ON CONFLICT (user_a, user_b) DO UPDATE SET user_a = EXCLUDED.user_a RETURNING id`,
+        )
         .run(a, b, isoNow());
       conversationId = result.lastInsertRowid;
     } else {
       conversationId = conv.id;
     }
-  } else if (await wantsNotifications(targetId, 'likes')) {
+  } else if ((!existing || existing.kind !== kind) && (await wantsNotifications(targetId, 'likes'))) {
     const meProfile = await getProfileRow(req.userId);
     await notify(
       targetId,
@@ -685,7 +751,9 @@ app.post('/api/profiles/:id/like', authRequired, h(async (req, res) => {
 
 app.post('/api/profiles/:id/pass', authRequired, h(async (req, res) => {
   const targetId = Number(req.params.id);
-  if (!(await getUserById(targetId)) || targetId === req.userId) return res.status(404).json({ error: 'Profil introuvable.' });
+  if (!Number.isInteger(targetId) || !(await getUserById(targetId)) || targetId === req.userId) {
+    return res.status(404).json({ error: 'Profil introuvable.' });
+  }
   await db.prepare(
     'INSERT INTO passes (from_user, to_user, created_at) VALUES (?, ?, ?) ON CONFLICT (from_user, to_user) DO UPDATE SET created_at = EXCLUDED.created_at',
   ).run(req.userId, targetId, isoNow());
@@ -700,8 +768,8 @@ app.get('/api/likes/received', authRequired, h(async (req, res) => {
   const items = [];
   for (const like of rows) {
     const row = await getProfileRow(like.from_user);
-    if (!row) continue;
-    const profile = mapProfile(row);
+    if (!row || row.suspended_at) continue;
+    const profile = mapPublicProfile(row);
     if (me.plan === 'free') {
       items.push({
         id: profile.id,
@@ -711,6 +779,7 @@ app.get('/api/likes/received', authRequired, h(async (req, res) => {
         country: profile.country,
         avatar: profile.avatar,
         verified: profile.verified,
+        kycVerified: profile.kycVerified,
         online: profile.online,
         kind: like.kind,
         likedAt: like.created_at,
@@ -737,8 +806,8 @@ app.get('/api/likes/sent', authRequired, h(async (req, res) => {
   const items = [];
   for (const like of rows) {
     const row = await getProfileRow(like.to_user);
-    if (!row || (await areBlocked(req.userId, like.to_user))) continue;
-    const profile = mapProfile(row);
+    if (!row || row.suspended_at || (await areBlocked(req.userId, like.to_user))) continue;
+    const profile = mapPublicProfile(row);
     const match = await findMatch(req.userId, like.to_user);
     items.push({
       ...profile,
@@ -794,7 +863,8 @@ app.get('/api/conversations/:id', authRequired, h(async (req, res) => {
 app.post('/api/conversations', authRequired, h(async (req, res) => {
   const targetId = Number(req.body?.userId);
   const me = await normalizePlan(await getUserById(req.userId));
-  if (!(await getUserById(targetId)) || targetId === req.userId || (await areBlocked(req.userId, targetId))) {
+  const targetUser = Number.isInteger(targetId) ? await getUserById(targetId) : null;
+  if (!targetUser || targetUser.suspended_at || targetId === req.userId || (await areBlocked(req.userId, targetId))) {
     return res.status(404).json({ error: 'Profil introuvable.' });
   }
   const match = await findMatch(req.userId, targetId);
@@ -808,7 +878,10 @@ app.post('/api/conversations', authRequired, h(async (req, res) => {
   if (!conv) {
     const [a, b] = req.userId < targetId ? [req.userId, targetId] : [targetId, req.userId];
     conv = await db
-      .prepare('INSERT INTO conversations (user_a, user_b, created_at, last_message_at) VALUES (?, ?, ?, NULL) RETURNING *')
+      .prepare(
+        `INSERT INTO conversations (user_a, user_b, created_at, last_message_at) VALUES (?, ?, ?, NULL)
+         ON CONFLICT (user_a, user_b) DO UPDATE SET user_a = EXCLUDED.user_a RETURNING *`,
+      )
       .get(a, b, isoNow());
   }
   res.json({ conversationId: conv.id });
@@ -820,7 +893,7 @@ app.get('/api/conversations/:id/messages', authRequired, h(async (req, res) => {
   if (!conv) return res.status(404).json({ error: 'Conversation introuvable.' });
   const otherId = otherParticipant(conv, req.userId);
   if (await areBlocked(req.userId, otherId)) return res.status(404).json({ error: 'Conversation introuvable.' });
-  const after = typeof req.query.after === 'string' ? req.query.after : null;
+  const after = typeof req.query.after === 'string' && ISO_DATE.test(req.query.after) ? req.query.after : null;
   let rows;
   if (after) {
     rows = await db
@@ -835,8 +908,15 @@ app.get('/api/conversations/:id/messages', authRequired, h(async (req, res) => {
   const other = await getProfileRow(otherId);
   const match = await findMatch(req.userId, otherId);
   const me = await normalizePlan(await getUserById(req.userId));
+  // Accusés de lecture (Gold/Platinum) : date du dernier de mes messages lu par l'autre membre.
+  const readRow = me.plan !== 'free'
+    ? await db
+      .prepare('SELECT MAX(created_at) AS at FROM messages WHERE conversation_id = ? AND sender_id = ? AND read_at IS NOT NULL')
+      .get(convId, req.userId)
+    : null;
   res.json({
     messages: rows.map((m) => serializeMessage(m, req.userId)),
+    readUpTo: readRow?.at || null,
     other: other ? await profileWithMeta(other, req.userId) : null,
     matched: !!match,
     canMessage: !!match || me.plan !== 'free',
@@ -844,7 +924,7 @@ app.get('/api/conversations/:id/messages', authRequired, h(async (req, res) => {
   });
 }));
 
-app.post('/api/conversations/:id/messages', authRequired, h(async (req, res) => {
+app.post('/api/conversations/:id/messages', authRequired, limitMessages, h(async (req, res) => {
   const convId = Number(req.params.id);
   const conv = await conversationForUser(convId, req.userId);
   if (!conv) return res.status(404).json({ error: 'Conversation introuvable.' });
@@ -858,8 +938,17 @@ app.post('/api/conversations/:id/messages', authRequired, h(async (req, res) => 
       code: 'PREMIUM_REQUIRED',
     });
   }
-  const body = clean(req.body?.body, 2000);
+  const otherAccount = await getUserById(otherId);
+  if (!otherAccount || otherAccount.suspended_at) {
+    return res.status(403).json({ error: 'Ce membre n’est plus disponible.' });
+  }
+  const body = clean(req.body?.body, 2000).replace(/\u0000/g, '');
   if (!body) return res.status(400).json({ error: 'Votre message est vide.' });
+  // Anti-spam : un même texte ne peut pas être envoyé en rafale.
+  const dupKey = `dupmsg:${req.userId}:${crypto.createHash('sha1').update(body.toLowerCase()).digest('hex')}`;
+  if (body.length > 12 && hit(dupKey, 4, 10 * 60 * 1000)) {
+    return res.status(429).json({ error: 'Vous avez déjà envoyé ce message plusieurs fois. Personnalisez-le un peu.', code: 'RATE_LIMITED' });
+  }
   const createdAt = isoNow();
   const messageRow = await db
     .prepare('INSERT INTO messages (conversation_id, sender_id, body, created_at, read_at) VALUES (?, ?, ?, ?, NULL) RETURNING *')
@@ -913,6 +1002,9 @@ app.post('/api/conversations/:id/read', authRequired, h(async (req, res) => {
   const convId = Number(req.params.id);
   const conv = await conversationForUser(convId, req.userId);
   if (!conv) return res.status(404).json({ error: 'Conversation introuvable.' });
+  if (await areBlocked(req.userId, otherParticipant(conv, req.userId))) {
+    return res.status(404).json({ error: 'Conversation introuvable.' });
+  }
   await db.prepare('UPDATE messages SET read_at = ? WHERE conversation_id = ? AND sender_id != ? AND read_at IS NULL').run(
     isoNow(),
     convId,
@@ -932,7 +1024,7 @@ app.get('/api/notifications', authRequired, h(async (req, res) => {
       type: r.type,
       title: r.title,
       body: r.body,
-      link: r.link,
+      link: safeInternalLink(r.link),
       read: !!r.read_at,
       createdAt: r.created_at,
     })),
@@ -950,6 +1042,135 @@ app.post('/api/notifications/read', authRequired, h(async (req, res) => {
   res.json({ ok: true });
 }));
 
+function publicBaseUrl(req) {
+  const configured = (process.env.PUBLIC_APP_URL || '').trim().replace(/\/+$/, '');
+  if (configured) return configured;
+  const origin = (req.get('origin') || '').trim().replace(/\/+$/, '');
+  // En preview Vercel, chaque déploiement a sa propre URL : l'origine de la
+  // requête est la seule adresse fiable pour le retour de paiement.
+  if (origin && process.env.VERCEL_ENV === 'preview') return origin;
+  if (process.env.NODE_ENV === 'production') {
+    throw new SebpayError(
+      'PUBLIC_APP_URL doit être configuré en production pour sécuriser le retour de paiement.',
+      { status: 503, code: 'PUBLIC_APP_URL_MISSING' },
+    );
+  }
+  return (origin || 'http://localhost:5173').replace(/\/+$/, '');
+}
+
+function sebpayCallbackUrl(baseUrl) {
+  const configured = (process.env.SEBPAY_CALLBACK_URL || '').trim();
+  if (configured) return configured;
+  return baseUrl.startsWith('https://') ? `${baseUrl}/api/payments/sebpay/webhook` : null;
+}
+
+function sebpayCheckoutState(session) {
+  if (session.transaction_status === 'approved') return 'approved';
+  if (session.status === 'expired') return 'expired';
+  if (session.transaction_status === 'rejected') return 'rejected';
+  return 'pending';
+}
+
+async function confirmSebpayCheckout(row, session) {
+  const state = sebpayCheckoutState(session);
+
+  if (state !== 'approved') {
+    if (state !== 'pending' && row.status !== 'approved') {
+      await db
+        .prepare("UPDATE sebpay_checkouts SET status = ?, transaction_id = ?, updated_at = ? WHERE id = ? AND status != 'approved'")
+        .run(state, session.transaction_id || row.transaction_id || null, isoNow(), row.id);
+    }
+    return { status: state, activated: false, expires: null };
+  }
+
+  const paidAmount = Number(session.amount);
+  if (!Number.isFinite(paidAmount) || Math.abs(paidAmount - Number(row.amount)) > 0.01) {
+    throw new Error(`Montant SebPay inattendu pour la référence ${row.external_reference}.`);
+  }
+  if (String(session.currency || '').toUpperCase() !== String(row.currency).toUpperCase()) {
+    throw new Error(`Devise SebPay inattendue pour la référence ${row.external_reference}.`);
+  }
+  if (session.external_reference && session.external_reference !== row.external_reference) {
+    throw new Error(`Référence SebPay inattendue pour le paiement #${row.id}.`);
+  }
+
+  const outcome = await transaction(async (tx) => {
+    const locked = await tx.get('SELECT * FROM sebpay_checkouts WHERE id = ? FOR UPDATE', row.id);
+    if (!locked || locked.status === 'approved') {
+      return { activated: false, expires: null };
+    }
+    const user = await tx.get('SELECT * FROM users WHERE id = ? FOR UPDATE', locked.user_id);
+    if (!user) return { activated: false, expires: null };
+
+    const plan = PLANS[locked.plan];
+    if (!plan) throw new Error(`Offre inconnue sur le paiement #${locked.id}.`);
+
+    const months = locked.months || 1;
+    const base =
+      user.plan_expires && new Date(user.plan_expires).getTime() > Date.now()
+        ? new Date(user.plan_expires)
+        : new Date();
+    const nextExpiry = new Date(base);
+    nextExpiry.setMonth(nextExpiry.getMonth() + months);
+    const expires = nextExpiry.toISOString();
+    const paidAt = isoNow();
+
+    await tx.run(
+      `UPDATE sebpay_checkouts
+          SET status = 'approved', transaction_id = ?, paid_at = ?, updated_at = ?, metadata = ?
+        WHERE id = ?`,
+      session.transaction_id || locked.transaction_id || null,
+      paidAt,
+      paidAt,
+      JSON.stringify(session.metadata || {}),
+      locked.id,
+    );
+    await tx.run(
+      'UPDATE users SET plan = ?, plan_months = ?, plan_expires = ?, auto_renew = 0 WHERE id = ?',
+      locked.plan,
+      months,
+      expires,
+      locked.user_id,
+    );
+
+    const alreadyBilled = await tx.get('SELECT id FROM billing WHERE reference = ?', locked.external_reference);
+    if (!alreadyBilled) {
+      const referenceTotal =
+        plan.prices?.[months]?.total ?? plan.prices?.[1]?.total ?? 0;
+      await tx.run(
+        `INSERT INTO billing
+           (user_id, plan, months, amount, currency, status, created_at, provider, reference, provider_amount, provider_currency)
+         VALUES (?, ?, ?, ?, ?, 'paid', ?, 'sebpay', ?, ?, ?)`,
+        locked.user_id,
+        locked.plan,
+        months,
+        referenceTotal,
+        plan.currency || 'USD',
+        paidAt,
+        locked.external_reference,
+        locked.amount,
+        locked.currency,
+      );
+    }
+
+    return { activated: true, expires };
+  });
+
+  if (outcome.activated) {
+    const planName = PLANS[row.plan]?.name || row.plan;
+    const formatted = new Date(outcome.expires).toLocaleDateString('fr-FR');
+    await notify(
+      row.user_id,
+      'system',
+      `Abonnement ${planName} activé`,
+      `Paiement Mobile Money de ${Number(row.amount).toLocaleString('fr-FR')} ${row.currency} confirmé. Votre formule ${planName} est active jusqu’au ${formatted}.`,
+      '/parametres?tab=abonnement',
+    );
+  }
+
+  return { status: 'approved', activated: outcome.activated, expires: outcome.expires };
+}
+
 app.get('/api/billing', authRequired, h(async (req, res) => {
   const me = await normalizePlan(await getUserById(req.userId));
   const history = (await db
@@ -962,58 +1183,239 @@ app.get('/api/billing', authRequired, h(async (req, res) => {
       amount: b.amount,
       currency: b.currency,
       status: b.status,
+      provider: b.provider || '',
+      reference: b.reference || '',
+      providerAmount: b.provider_amount ?? null,
+      providerCurrency: b.provider_currency || null,
       createdAt: b.created_at,
     }));
-  res.json({ plans: PLANS, current: { ...planInfo(me), plan: me.plan }, history });
+  res.json({
+    plans: PLANS,
+    payment: mobileMoneyOptions(),
+    current: { ...planInfo(me), plan: me.plan },
+    history,
+  });
 }));
 
-app.post('/api/billing/checkout', authRequired, h(async (req, res) => {
+app.post('/api/billing/sebpay/checkout', authRequired, limitCheckout, h(async (req, res) => {
+  if (!sebpayConfigured()) {
+    return res.status(503).json({
+      error: 'Le paiement Mobile Money n’est pas encore configuré sur ce serveur.',
+      code: 'SEBPAY_NOT_CONFIGURED',
+    });
+  }
+
   const plan = req.body?.plan;
   if (!['gold', 'platinum'].includes(plan)) {
     return res.status(400).json({ error: 'Offre invalide.' });
   }
-  const months = 1;
-  const price = PLANS[plan].prices[months];
+  const country = mobileMoneyCountry(req.body?.country);
+  if (!country) {
+    return res.status(400).json({ error: 'Choisissez un pays Mobile Money pris en charge.' });
+  }
+  const amount = mobileMoneyPrice(plan, country.currency);
+  if (!amount) {
+    return res.status(400).json({ error: 'Cette offre n’est pas disponible dans cette devise.' });
+  }
+
   const user = await getUserById(req.userId);
-  const base = user.plan_expires && new Date(user.plan_expires).getTime() > Date.now() ? new Date(user.plan_expires) : new Date();
-  const expires = new Date(base);
-  expires.setMonth(expires.getMonth() + months);
-  await db.prepare('UPDATE users SET plan = ?, plan_months = ?, plan_expires = ?, auto_renew = 1 WHERE id = ?').run(
-    plan,
-    months,
-    expires.toISOString(),
-    req.userId,
-  );
-  await db.prepare('INSERT INTO billing (user_id, plan, months, amount, currency, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)').run(
-    req.userId,
-    plan,
-    months,
-    price.total,
-    'USD',
-    'paid',
-    isoNow(),
-  );
-  await notify(
-    req.userId,
-    'system',
-    `Abonnement ${PLANS[plan].name} activé`,
-    `Paiement simulé de ${price.total.toLocaleString('fr-FR')} $ accepté. Le débit automatique mensuel est activé ; vous pouvez le désactiver à tout moment.`,
-    '/parametres?tab=abonnement',
-  );
-  res.json({ ok: true, ...(await mePayload(req.userId)) });
+  if (!user) return res.status(404).json({ error: 'Compte introuvable.' });
+
+  // Réutiliser une session encore ouverte évite de créer un doublon si le
+  // membre clique deux fois sur « Payer ».
+  const reusableSince = new Date(Date.now() - 25 * 60 * 1000).toISOString();
+  const pending = await db
+    .prepare(
+      `SELECT * FROM sebpay_checkouts
+        WHERE user_id = ? AND plan = ? AND currency = ? AND status = 'pending'
+          AND checkout_url != '' AND created_at > ?
+        ORDER BY id DESC LIMIT 1`,
+    )
+    .get(req.userId, plan, country.currency, reusableSince);
+  if (pending) {
+    return res.json({
+      ok: true,
+      checkoutUrl: pending.checkout_url,
+      sessionId: pending.checkout_session_id,
+      reference: pending.external_reference,
+      amount: pending.amount,
+      currency: pending.currency,
+      country: pending.country,
+    });
+  }
+
+  const baseUrl = publicBaseUrl(req);
+  const callbackUrl = sebpayCallbackUrl(baseUrl);
+  const reference = `SNK-${req.userId}-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
+  const profile = await getProfileRow(req.userId);
+  const metadata = { userId: user.id, plan, months: 1, country: country.code, reference };
+
+  const payload = {
+    amount,
+    currency: country.currency,
+    redirect_url: `${baseUrl}/paiement/retour`,
+    cancel_url: `${baseUrl}/tarifs?paiement=annule`,
+    external_reference: reference,
+    description: `Sankofa ${PLANS[plan].name} — abonnement 1 mois`,
+    customer_email: user.email,
+    metadata,
+  };
+  if (profile?.first_name) payload.customer_name = profile.first_name;
+  if (callbackUrl) payload.callback_url = callbackUrl;
+
+  let session;
+  try {
+    session = await createCheckoutSession(payload);
+  } catch (err) {
+    console.error('[sebpay] création de session refusée', {
+      status: err.status,
+      code: err.code,
+      reference,
+    });
+    return res.status(err.status || 502).json({
+      error: err.message || 'Le paiement Mobile Money est indisponible.',
+      code: err.code || 'SEBPAY_ERROR',
+    });
+  }
+
+  const sessionId = String(session.id || '');
+  if (!sessionId || !session.checkout_url || !isSafeHttpsUrl(session.checkout_url)) {
+    return res.status(502).json({ error: 'SebPay n’a pas renvoyé de page de paiement valide.' });
+  }
+
+  const createdAt = isoNow();
+  await db
+    .prepare(
+      `INSERT INTO sebpay_checkouts
+         (user_id, plan, months, amount, currency, country, external_reference, checkout_session_id,
+          status, checkout_url, customer_email, metadata, created_at, updated_at)
+       VALUES (?, ?, 1, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?)`,
+    )
+    .run(
+      req.userId,
+      plan,
+      amount,
+      country.currency,
+      country.code,
+      reference,
+      sessionId,
+      session.checkout_url,
+      user.email,
+      JSON.stringify(metadata),
+      createdAt,
+      createdAt,
+    );
+
+  res.status(201).json({
+    ok: true,
+    checkoutUrl: session.checkout_url,
+    sessionId,
+    reference,
+    amount,
+    currency: country.currency,
+    country: country.code,
+  });
 }));
 
-app.post('/api/billing/auto-renew', authRequired, h(async (req, res) => {
-  await db.prepare('UPDATE users SET auto_renew = ? WHERE id = ?').run(asBool(req.body?.autoRenew) ? 1 : 0, req.userId);
-  res.json({ ok: true, autoRenew: asBool(req.body?.autoRenew) });
+app.post('/api/billing/sebpay/confirm', authRequired, limitCheckout, h(async (req, res) => {
+  const sessionId = clean(req.body?.checkoutSessionId, 200);
+  if (!sessionId) return res.status(400).json({ error: 'Session de paiement manquante.' });
+
+  const row = await db
+    .prepare('SELECT * FROM sebpay_checkouts WHERE checkout_session_id = ? AND user_id = ?')
+    .get(sessionId, req.userId);
+  if (!row) return res.status(404).json({ error: 'Paiement introuvable.' });
+
+  if (row.status === 'approved') {
+    return res.json({ ok: true, status: 'approved', me: await mePayload(req.userId) });
+  }
+
+  let session;
+  try {
+    session = await getCheckoutSession(sessionId);
+  } catch (err) {
+    return res.status(err.status || 502).json({
+      error: err.message || 'Vérification du paiement impossible.',
+      code: err.code || 'SEBPAY_ERROR',
+    });
+  }
+
+  let result;
+  try {
+    result = await confirmSebpayCheckout(row, { ...session, transaction_id: session.transaction_id });
+  } catch (err) {
+    console.error('[sebpay] confirmation impossible', { checkoutId: row.id, error: err.message });
+    return res.status(502).json({ error: 'La confirmation du paiement a échoué. Réessayez dans un instant.' });
+  }
+
+  res.json({
+    ok: true,
+    status: result.status,
+    retryable: result.status === 'rejected' && session.status === 'open',
+    checkoutUrl: result.status === 'rejected' && session.status === 'open' ? row.checkout_url : null,
+    me: result.status === 'approved' ? await mePayload(req.userId) : null,
+  });
+}));
+
+app.post('/api/payments/sebpay/webhook', h(async (req, res) => {
+  const signature = req.get('x-sebpay-signature');
+  if (!verifyWebhookSignature(req.rawBody, signature)) {
+    return res.status(401).json({ error: 'Signature SebPay invalide.' });
+  }
+
+  const body = req.body && typeof req.body === 'object' ? req.body : {};
+  const event = body.data && typeof body.data === 'object' ? body.data : body;
+  const sessionId = clean(event.checkout_session_id, 200);
+  const reference = clean(event.external_reference, 200);
+
+  if (!sessionId && !reference) {
+    return res.status(400).json({ error: 'Événement SebPay incomplet.' });
+  }
+
+  const row = sessionId
+    ? await db.prepare('SELECT * FROM sebpay_checkouts WHERE checkout_session_id = ?').get(sessionId)
+    : await db.prepare('SELECT * FROM sebpay_checkouts WHERE external_reference = ?').get(reference);
+  if (!row) {
+    // Paiement d'un autre marchand ou référence inconnue : acquitter sans agir.
+    return res.json({ received: true });
+  }
+  if (row.status === 'approved') {
+    return res.json({ received: true });
+  }
+
+  let session;
+  try {
+    session = await getCheckoutSession(sessionId || row.external_reference, { timeoutMs: 6000 });
+  } catch (err) {
+    console.error('[sebpay] webhook : vérification indisponible', {
+      checkoutId: row.id,
+      code: err.code,
+    });
+    // Réponse non-2xx : SebPay réessaiera (30 s puis 2 min).
+    return res.status(503).json({ error: 'Vérification SebPay indisponible.' });
+  }
+
+  try {
+    await confirmSebpayCheckout(row, {
+      ...session,
+      transaction_id: session.transaction_id || event.transaction_id,
+    });
+  } catch (err) {
+    console.error('[sebpay] webhook : activation impossible', { checkoutId: row.id, error: err.message });
+    return res.status(500).json({ error: 'Traitement du paiement impossible.' });
+  }
+
+  res.json({ received: true });
 }));
 
 app.post('/api/billing/downgrade', authRequired, h(async (req, res) => {
-  await db.prepare("UPDATE users SET plan = 'free', plan_months = NULL, plan_expires = NULL, auto_renew = 0 WHERE id = ?").run(req.userId);
+  await db
+    .prepare("UPDATE users SET plan = 'free', plan_months = NULL, plan_expires = NULL, auto_renew = 0, incognito = 0 WHERE id = ?")
+    .run(req.userId);
   res.json({ ok: true, ...(await mePayload(req.userId)) });
 }));
 
-app.post('/api/conversations/:id/meet', authRequired, h(async (req, res) => {
+app.post('/api/conversations/:id/meet', authRequired, limitMeets, h(async (req, res) => {
   const convId = Number(req.params.id);
   const conv = await conversationForUser(convId, req.userId);
   if (!conv) return res.status(404).json({ error: 'Conversation introuvable.' });
@@ -1110,14 +1512,20 @@ app.post('/api/meets/:id/decline', authRequired, h(async (req, res) => {
     return res.status(409).json({ error: 'Cette demande n’est plus en attente.' });
   }
   const decidedAt = isoNow();
-  await db.prepare("UPDATE meets SET status = 'declined', decided_at = ? WHERE id = ?").run(decidedAt, meet.id);
+  const updated = await db
+    .prepare("UPDATE meets SET status = 'declined', decided_at = ? WHERE id = ? AND status = 'proposed'")
+    .run(decidedAt, meet.id);
+  if (!updated.changes) return res.status(409).json({ error: 'Cette demande n’est plus en attente.' });
   const otherId = meet.user_a === req.userId ? meet.user_b : meet.user_a;
   const me = await getProfileRow(req.userId);
+  const cancelledByProposer = meet.proposed_by === req.userId;
   await notify(
     otherId,
     'meet',
-    'Demande de rencontre déclinée',
-    `${me.first_name} ne souhaite pas donner suite pour le moment.`,
+    cancelledByProposer ? 'Demande de rencontre annulée' : 'Demande de rencontre déclinée',
+    cancelledByProposer
+      ? `${me.first_name} a retiré sa proposition de rencontre pour le moment.`
+      : `${me.first_name} ne souhaite pas donner suite pour le moment.`,
     `/messages/${meet.conversation_id}`,
   );
   res.json({ ok: true, meet: await meetView(await db.prepare('SELECT * FROM meets WHERE id = ?').get(meet.id), req.userId) });
@@ -1143,10 +1551,19 @@ app.put('/api/me/profile', authRequired, h(async (req, res) => {
     drinking: ['drinking', 0, 60],
     relationshipGoal: ['relationship_goal', 0, 80],
   };
+  if (typeof b.relationshipGoal === 'string' && b.relationshipGoal && !RELATIONSHIP_GOALS.includes(b.relationshipGoal)) {
+    return res.status(400).json({ error: 'Projet de relation invalide.', field: 'relationshipGoal' });
+  }
+  if (typeof b.originCountry === 'string' && b.originCountry && !COUNTRIES.includes(b.originCountry)) {
+    return res.status(400).json({ error: 'Pays d’origine invalide.', field: 'originCountry' });
+  }
+  const fieldLabels = { firstName: 'Le prénom', city: 'La ville' };
   for (const [key, [column, min, max]] of Object.entries(strFields)) {
     if (typeof b[key] === 'string') {
       const value = b[key].trim().slice(0, max);
-      if (value.length < min) return res.status(400).json({ error: `Le champ ${key} est invalide.` });
+      if (value.length < min) {
+        return res.status(400).json({ error: `${fieldLabels[key] || 'Ce champ'} doit contenir au moins ${min} caractères.`, field: key });
+      }
       sets.push(`${column} = ?`);
       values.push(value);
     }
@@ -1196,11 +1613,39 @@ app.put('/api/me/profile', authRequired, h(async (req, res) => {
   res.json(await mePayload(req.userId));
 }));
 
+async function deleteStoredPhoto(url, userId) {
+  const stored = STORED_PHOTO_PATH.exec(url);
+  if (stored) {
+    await db.prepare('DELETE FROM profile_photos WHERE id = ? AND user_id = ?').run(stored[1], userId);
+  }
+}
+
+app.get('/api/photos/:id', h(async (req, res) => {
+  const id = String(req.params.id || '');
+  if (!/^[0-9a-f-]{36}$/.test(id)) return res.status(404).end();
+  const row = await db.prepare('SELECT mime, data FROM profile_photos WHERE id = ?').get(id);
+  if (!row) return res.status(404).end();
+  const mime = ['image/png', 'image/jpeg', 'image/webp'].includes(row.mime) ? row.mime : 'application/octet-stream';
+  res.setHeader('Content-Type', mime);
+  res.setHeader('Content-Disposition', 'inline');
+  res.setHeader('Cache-Control', 'public, max-age=86400, immutable');
+  res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
+  res.send(row.data);
+}));
+
 app.post('/api/me/avatar', authRequired, h(async (req, res) => {
   const row = await getProfileRow(req.userId);
   const avatar = allowedAvatar(req.body?.avatar, row?.gender || 'Femme');
   const photos = parseJSON(row.photos, []);
-  const nextPhotos = photos.includes(avatar) ? photos : [avatar, ...photos].slice(0, 6);
+  let nextPhotos;
+  if (photos.includes(avatar)) {
+    nextPhotos = [avatar, ...photos.filter((photo) => photo !== avatar)].slice(0, MAX_PROFILE_PHOTOS);
+  } else if (avatar.startsWith('/avatars/')) {
+    // Un avatar illustré ne remplace pas les photos réelles de la galerie.
+    nextPhotos = photos.length ? photos : [avatar];
+  } else {
+    nextPhotos = [avatar, ...photos].slice(0, MAX_PROFILE_PHOTOS);
+  }
   await db.prepare('UPDATE profiles SET avatar = ?, photos = ?, updated_at = ? WHERE user_id = ?').run(
     avatar,
     JSON.stringify(nextPhotos),
@@ -1210,30 +1655,39 @@ app.post('/api/me/avatar', authRequired, h(async (req, res) => {
   res.json({ avatar, photos: nextPhotos });
 }));
 
-app.post('/api/me/photos', authRequired, h(async (req, res) => {
-  const dataUrl = req.body?.dataUrl;
-  const match = /^data:image\/(png|jpeg|jpg|webp);base64,([A-Za-z0-9+/=\s]+)$/.exec(String(dataUrl || ''));
-  if (!match) return res.status(400).json({ error: 'Format d’image non pris en charge (PNG, JPEG ou WebP).' });
-  const ext = match[1] === 'jpeg' ? 'jpg' : match[1];
-  const buffer = Buffer.from(match[2], 'base64');
-  if (buffer.length > 6 * 1024 * 1024) return res.status(413).json({ error: 'L’image dépasse 6 Mo.' });
-  const filename = `u${req.userId}-${Date.now()}-${crypto.randomBytes(4).toString('hex')}.${ext}`;
-  fs.writeFileSync(path.join(UPLOAD_DIR, filename), buffer);
-  const url = `/uploads/${filename}`;
+app.post('/api/me/photos', authRequired, limitUploads, h(async (req, res) => {
+  let image;
+  try {
+    image = decodeImageDataUrl(req.body?.dataUrl, { maxBytes: 6 * 1024 * 1024, label: 'La photo' });
+  } catch (err) {
+    return res.status(err.status || 400).json({ error: err.message });
+  }
+  const { buffer, mime } = image;
   const row = await getProfileRow(req.userId);
   const photos = parseJSON(row.photos, []);
-  if (photos.length >= 6) {
-    fs.unlinkSync(path.join(UPLOAD_DIR, filename));
-    return res.status(400).json({ error: 'Vous avez atteint la limite de 6 photos.' });
+  const replace = typeof req.body?.replace === 'string' ? req.body.replace : null;
+  const replacing = Boolean(replace && photos.includes(replace));
+  if (photos.length >= MAX_PROFILE_PHOTOS && !replacing) {
+    return res.status(400).json({ error: 'Vous avez atteint la limite de 3 photos.' });
   }
-  const nextPhotos = [...photos, url];
-  const avatar = row.avatar && !photos.length ? url : row.avatar || url;
+  const id = crypto.randomUUID();
+  await db.prepare('INSERT INTO profile_photos (id, user_id, mime, data, created_at) VALUES (?, ?, ?, ?, ?)').run(
+    id,
+    req.userId,
+    mime,
+    buffer,
+    isoNow(),
+  );
+  const url = `/api/photos/${id}`;
+  const nextPhotos = replacing ? photos.map((photo) => (photo === replace ? url : photo)) : [...photos, url];
+  const avatar = replacing && row.avatar === replace ? url : row.avatar || url;
   await db.prepare('UPDATE profiles SET photos = ?, avatar = ?, updated_at = ? WHERE user_id = ?').run(
     JSON.stringify(nextPhotos),
     avatar,
     isoNow(),
     req.userId,
   );
+  if (replacing) await deleteStoredPhoto(replace, req.userId);
   res.json({ photos: nextPhotos, avatar });
 }));
 
@@ -1248,7 +1702,9 @@ app.delete('/api/me/photos', authRequired, h(async (req, res) => {
     const letter = row.gender === 'Homme' ? 'h' : row.gender === 'Non-binaire' ? 'n' : 'f';
     avatar = nextPhotos[0] || `/avatars/default-${letter}-1.svg`;
   }
-  if (url.startsWith('/uploads/')) {
+  if (STORED_PHOTO_PATH.test(url)) {
+    await deleteStoredPhoto(url, req.userId);
+  } else if (url.startsWith('/uploads/')) {
     const filename = path.basename(url);
     try {
       fs.unlinkSync(path.join(UPLOAD_DIR, filename));
@@ -1269,14 +1725,10 @@ const KYC_DOC_LABELS = { cni: 'Carte nationale d’identité', passport: 'Passep
 const KYC_MAX_BYTES = 8 * 1024 * 1024;
 
 function saveKycImage(dataUrl, userId, kind) {
-  const match = /^data:image\/(png|jpeg|jpg|webp);base64,([A-Za-z0-9+/=\s]+)$/.exec(String(dataUrl || ''));
-  if (!match) throw Object.assign(new Error('Format d’image non pris en charge (PNG, JPEG ou WebP).'), { status: 400 });
-  const ext = match[1] === 'jpeg' ? 'jpg' : match[1];
-  const buffer = Buffer.from(match[2], 'base64');
-  if (buffer.length > KYC_MAX_BYTES) throw Object.assign(new Error('L’image dépasse 8 Mo.'), { status: 413 });
-  if (buffer.length < 1024) throw Object.assign(new Error('L’image semble vide ou corrompue.'), { status: 400 });
+  const labels = { front: 'Le recto', back: 'Le verso', selfie: 'Le selfie' };
+  const { buffer, ext } = decodeImageDataUrl(dataUrl, { maxBytes: KYC_MAX_BYTES, minBytes: 1024, label: labels[kind] || 'L’image' });
   const filename = `kyc-${userId}-${kind}-${Date.now()}-${crypto.randomBytes(5).toString('hex')}.${ext}`;
-  fs.writeFileSync(path.join(KYC_DIR, filename), buffer);
+  fs.writeFileSync(path.join(KYC_DIR, filename), buffer, { mode: 0o600 });
   return filename;
 }
 
@@ -1316,11 +1768,12 @@ app.get('/api/me/kyc', authRequired, h(async (req, res) => {
     kyc: kycSummary(row),
     detail: kycMemberDetail(row),
     verified: !!profile?.verified,
+    kycVerified: !!profile?.kyc_verified,
     docTypes: KYC_DOC_TYPES.map((id) => ({ id, label: KYC_DOC_LABELS[id], backRequired: id !== 'passport' })),
   });
 }));
 
-app.post('/api/me/kyc', authRequired, h(async (req, res) => {
+app.post('/api/me/kyc', authRequired, limitKyc, h(async (req, res) => {
   const body = req.body || {};
   const docType = clean(body.docType, 20);
   if (!KYC_DOC_TYPES.includes(docType)) return res.status(400).json({ error: 'Type de document invalide.' });
@@ -1383,7 +1836,7 @@ app.post('/api/me/kyc', authRequired, h(async (req, res) => {
         req.userId, docType, fullName, docNumber, birthdate.slice(0, 10), issuingCountry, expiresAt,
         frontFile, backFile, selfieFile, now, now,
       );
-      await tx.run('UPDATE profiles SET verified = 0, updated_at = ? WHERE user_id = ?', now, req.userId);
+      await tx.run('UPDATE profiles SET verified = 0, kyc_verified = 0, updated_at = ? WHERE user_id = ?', now, req.userId);
     });
   } catch (err) {
     for (const name of [frontFile, backFile, selfieFile]) {
@@ -1412,6 +1865,7 @@ app.get('/api/me/kyc/file/:kind', authRequired, h(async (req, res) => {
   const filePath = path.join(KYC_DIR, path.basename(filename));
   if (!fs.existsSync(filePath)) return res.status(404).json({ error: 'Document introuvable.' });
   res.setHeader('Cache-Control', 'private, no-store');
+  res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
   res.sendFile(filePath);
 }));
 
@@ -1424,22 +1878,33 @@ app.delete('/api/me/kyc', authRequired, h(async (req, res) => {
   res.json({ ok: true, kyc: kycSummary(null) });
 }));
 
-app.put('/api/me/password', authRequired, h(async (req, res) => {
+app.put('/api/me/password', authRequired, limitSensitive, h(async (req, res) => {
   const current = typeof req.body?.currentPassword === 'string' ? req.body.currentPassword : '';
   const next = typeof req.body?.newPassword === 'string' ? req.body.newPassword : '';
   if (!verifyPassword(current, req.user.password_hash)) {
-    return res.status(400).json({ error: 'Mot de passe actuel incorrect.' });
+    return res.status(400).json({ error: 'Mot de passe actuel incorrect.', field: 'currentPassword' });
   }
-  if (next.length < 8 || next.length > 72) {
-    return res.status(400).json({ error: 'Le nouveau mot de passe doit contenir entre 8 et 72 caractères.' });
+  const weak = passwordProblem(next, { email: req.user.email });
+  if (weak) return res.status(400).json({ error: weak, field: 'newPassword' });
+  if (next === current) {
+    return res.status(400).json({ error: 'Le nouveau mot de passe doit être différent de l’actuel.', field: 'newPassword' });
   }
-  await db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(hashPassword(next), req.userId);
-  res.json({ ok: true });
+  // Changer de mot de passe déconnecte tous les autres appareils ; l'appareil
+  // courant reçoit un nouveau jeton.
+  const updated = await db
+    .prepare('UPDATE users SET password_hash = ?, session_version = session_version + 1 WHERE id = ? RETURNING session_version')
+    .get(hashPassword(next), req.userId);
+  res.json({ ok: true, token: createToken(req.userId, updated.session_version) });
 }));
 
 app.put('/api/me/privacy', authRequired, h(async (req, res) => {
-  await db.prepare('UPDATE users SET incognito = ? WHERE id = ?').run(asBool(req.body?.incognito) ? 1 : 0, req.userId);
-  res.json({ ok: true, incognito: asBool(req.body?.incognito) });
+  const wanted = asBool(req.body?.incognito);
+  const me = await normalizePlan(req.user);
+  if (wanted && me.plan !== 'platinum') {
+    return res.status(403).json({ error: 'Le mode incognito est réservé aux membres Platinum.', code: 'PREMIUM_REQUIRED' });
+  }
+  await db.prepare('UPDATE users SET incognito = ? WHERE id = ?').run(wanted ? 1 : 0, req.userId);
+  res.json({ ok: true, incognito: wanted });
 }));
 
 app.put('/api/me/notifications', authRequired, h(async (req, res) => {
@@ -1460,14 +1925,16 @@ app.get('/api/me/blocks', authRequired, h(async (req, res) => {
   const items = [];
   for (const b of rows) {
     const row = await getProfileRow(b.blocked_id);
-    if (row) items.push({ ...mapProfile(row), blockedAt: b.created_at });
+    if (row) items.push({ ...mapPublicProfile(row), blockedAt: b.created_at });
   }
   res.json({ items });
 }));
 
 app.post('/api/blocks/:id', authRequired, h(async (req, res) => {
   const target = Number(req.params.id);
-  if (!(await getUserById(target)) || target === req.userId) return res.status(404).json({ error: 'Profil introuvable.' });
+  if (!Number.isInteger(target) || !(await getUserById(target)) || target === req.userId) {
+    return res.status(404).json({ error: 'Profil introuvable.' });
+  }
   await transaction(async (tx) => {
     await tx.run(
       'INSERT INTO blocks (blocker_id, blocked_id, created_at) VALUES (?, ?, ?) ON CONFLICT (blocker_id, blocked_id) DO NOTHING',
@@ -1487,12 +1954,24 @@ app.delete('/api/blocks/:id', authRequired, h(async (req, res) => {
   res.json({ ok: true });
 }));
 
-app.post('/api/reports', authRequired, h(async (req, res) => {
+app.post('/api/reports', authRequired, limitReports, h(async (req, res) => {
   const target = Number(req.body?.userId);
   const reason = clean(req.body?.reason, 100);
   const details = clean(req.body?.details, 1500);
-  if (!(await getUserById(target)) || target === req.userId) return res.status(404).json({ error: 'Profil introuvable.' });
+  if (!Number.isInteger(target) || !(await getUserById(target)) || target === req.userId) {
+    return res.status(404).json({ error: 'Profil introuvable.' });
+  }
   if (!reason) return res.status(400).json({ error: 'Sélectionnez un motif.' });
+  // Un seul signalement ouvert par couple signaleur/signalé : on complète l'existant.
+  const duplicate = await db
+    .prepare("SELECT id FROM reports WHERE reporter_id = ? AND reported_id = ? AND status = 'open'")
+    .get(req.userId, target);
+  if (duplicate) {
+    if (details) {
+      await db.prepare("UPDATE reports SET details = LEFT(details || ' — ' || ?, 3000) WHERE id = ?").run(details, duplicate.id);
+    }
+    return res.json({ ok: true, duplicate: true });
+  }
   await db.prepare('INSERT INTO reports (reporter_id, reported_id, reason, details, created_at) VALUES (?, ?, ?, ?, ?)').run(
     req.userId,
     target,
@@ -1504,8 +1983,21 @@ app.post('/api/reports', authRequired, h(async (req, res) => {
   res.json({ ok: true });
 }));
 
-app.delete('/api/me', authRequired, h(async (req, res) => {
+app.delete('/api/me', authRequired, limitSensitive, h(async (req, res) => {
+  const password = typeof req.body?.password === 'string' ? req.body.password : '';
+  if (!verifyPassword(password, req.user.password_hash)) {
+    return res.status(400).json({ error: 'Mot de passe incorrect. Confirmez votre identité pour supprimer le compte.', field: 'password' });
+  }
+  const kyc = await getKycRow(req.userId);
+  const profile = await getProfileRow(req.userId);
   await db.prepare('DELETE FROM users WHERE id = ?').run(req.userId);
+  // Effacement des fichiers hors base : pièces d'identité et anciennes photos.
+  removeKycFiles(kyc);
+  for (const url of parseJSON(profile?.photos, [])) {
+    if (typeof url === 'string' && url.startsWith('/uploads/')) {
+      try { fs.unlinkSync(path.join(UPLOAD_DIR, path.basename(url))); } catch { /* déjà supprimé */ }
+    }
+  }
   res.json({ ok: true });
 }));
 
@@ -1513,26 +2005,53 @@ app.use('/api', (req, res) => res.status(404).json({ error: 'Route API introuvab
 
 const distDir = path.resolve(__dirname, '../dist');
 if (fs.existsSync(distDir)) {
-  app.use(express.static(distDir));
-  app.get('*', (req, res) => res.sendFile(path.join(distDir, 'index.html')));
-}
-
-app.use((err, req, res, next) => {
-  console.error('[express]', err);
-  if (res.headersSent) return next(err);
-  res.status(500).json({ error: 'Une erreur interne est survenue.' });
-});
-
-async function start() {
-  await initDb();
-  await ensureDefaultAdmin();
-  await seedIfEmpty();
-  app.listen(PORT, () => {
-    console.log(`[sankofa] API prête sur http://localhost:${PORT}`);
+  app.use('/assets', express.static(path.join(distDir, 'assets'), { maxAge: '1y', immutable: true }));
+  app.use(express.static(distDir, { index: false }));
+  app.get('*', (req, res) => {
+    res.setHeader('Cache-Control', 'no-cache');
+    res.sendFile(path.join(distDir, 'index.html'));
   });
 }
 
-start().catch((err) => {
-  console.error('[sankofa] démarrage impossible', err);
-  process.exit(1);
+app.use((err, req, res, next) => {
+  if (res.headersSent) return next(err);
+  if (err?.type === 'entity.too.large') {
+    return res.status(413).json({ error: 'Le contenu envoyé est trop volumineux. Réduisez la taille des images.', code: 'PAYLOAD_TOO_LARGE' });
+  }
+  if (err?.type === 'entity.parse.failed') {
+    return res.status(400).json({ error: 'Requête mal formée.', code: 'BAD_JSON' });
+  }
+  console.error('[express]', err);
+  res.status(500).json({ error: 'Une erreur interne est survenue.' });
 });
+
+let readyPromise = null;
+
+export function ensureServerReady() {
+  if (!readyPromise) {
+    readyPromise = (async () => {
+      await initDb();
+      await ensureDefaultAdmin();
+      await seedIfEmpty();
+    })().catch((err) => {
+      readyPromise = null;
+      throw err;
+    });
+  }
+  return readyPromise;
+}
+
+export { app };
+
+if (!process.env.VERCEL) {
+  ensureServerReady()
+    .then(() => {
+      app.listen(PORT, () => {
+        console.log(`[sankofa] API prête sur http://localhost:${PORT}`);
+      });
+    })
+    .catch((err) => {
+      console.error('[sankofa] démarrage impossible', err);
+      process.exit(1);
+    });
+}

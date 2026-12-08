@@ -69,7 +69,9 @@ export function NotificationsPage() {
       setItems((current) => current.map((entry) => (entry.id === item.id ? { ...entry, read: true } : entry)));
       api.markNotificationsRead(item.id).then(() => refresh()).catch(() => undefined);
     }
-    navigate(item.link || '/decouvrir');
+    const link = item.link || '';
+    // Navigation interne uniquement : un lien externe ou « //domaine » est ignoré.
+    navigate(link.startsWith('/') && !link.startsWith('//') ? link : '/decouvrir');
   };
 
   const markAll = async () => {

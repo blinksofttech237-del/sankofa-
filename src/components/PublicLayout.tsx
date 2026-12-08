@@ -40,7 +40,7 @@ export function SiteFooter() {
             Créer mon profil <ArrowUpRight size={15} />
           </Link>
           <span className="footer-note">
-            <Sparkles size={14} /> Démonstration produit — aucun paiement réel.
+            <Sparkles size={14} /> Démonstration produit — profils fictifs. Paiements Mobile Money via SebPay.
           </span>
         </div>
       </div>
@@ -63,6 +63,7 @@ interface PublicLayoutProps {
 export function PublicLayout({ children }: PublicLayoutProps) {
   return (
     <div className="public-shell">
+      <a href="#contenu" className="skip-link">Aller au contenu principal</a>
       <header className="public-header">
         <div className="container ph-inner">
           <Logo variant="dark" />
@@ -78,7 +79,9 @@ export function PublicLayout({ children }: PublicLayoutProps) {
           </div>
         </div>
       </header>
-      {children ?? <Outlet />}
+      <main id="contenu" tabIndex={-1} className="public-main">
+        {children ?? <Outlet />}
+      </main>
       <SiteFooter />
     </div>
   );

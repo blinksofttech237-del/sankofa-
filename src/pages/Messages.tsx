@@ -20,7 +20,7 @@ import { api, ApiError } from '../lib/api';
 import type { Conversation, Message, MessagesResponse } from '../lib/types';
 import { cx, dayLabel, formatTime, isPremium, shortDayLabel, timeAgo } from '../lib/utils';
 import { Avatar } from '../components/Avatar';
-import { VerifiedBadge } from '../components/Badges';
+import { KycVerifiedBadge, VerifiedBadge } from '../components/Badges';
 import { EmptyState } from '../components/EmptyState';
 import { Modal } from '../components/Modal';
 import { UpgradeDialog } from '../components/UpgradeDialog';
@@ -45,6 +45,7 @@ export function MessagesPage() {
   const [meetPending, setMeetPending] = useState<'propose' | 'accept' | 'decline' | null>(null);
 
   const lastTsRef = useRef<string | null>(null);
+  const composerRef = useRef<HTMLTextAreaElement | null>(null);
   const endRef = useRef<HTMLDivElement | null>(null);
   const startedRef = useRef(false);
   const messageCountRef = useRef(0);
@@ -66,7 +67,9 @@ export function MessagesPage() {
 
   useEffect(() => {
     loadList(true);
-    const timer = window.setInterval(() => loadList(false), 15000);
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === 'visible') loadList(false);
+    }, 15000);
     return () => window.clearInterval(timer);
   }, [loadList]);
 
@@ -86,22 +89,31 @@ export function MessagesPage() {
         const response = await api.messages(conversationId, initial ? undefined : lastTsRef.current ?? undefined);
         if (!active) return;
         setThread((current) => {
-          if (initial || !current) return response;
+          const applyReceipts = (messages: Message[]) => {
+            const readUpTo = response.readUpTo;
+            if (!readUpTo) return messages;
+            // Accusés de lecture : tous mes messages jusqu'à cette date sont lus.
+            return messages.map((message) =>
+              message.mine && !message.readAt && message.createdAt <= readUpTo
+                ? { ...message, readAt: readUpTo }
+                : message,
+            );
+          };
+          if (initial || !current) return { ...response, messages: applyReceipts(response.messages) };
           if (!response.messages.length) {
             return {
               ...current,
+              messages: applyReceipts(current.messages),
               other: response.other,
               matched: response.matched,
               canMessage: response.canMessage,
               meet: response.meet,
             };
           }
-          const merged = [...current.messages];
-          response.messages.forEach((message) => {
-            if (!merged.some((item) => item.id === message.id)) merged.push(message);
-          });
-          merged.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
-          return { ...current, ...response, messages: merged };
+          const known = new Set(current.messages.map((item) => item.id));
+          const merged = [...current.messages, ...response.messages.filter((message) => !known.has(message.id))];
+          merged.sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id - b.id);
+          return { ...current, ...response, messages: applyReceipts(merged) };
         });
         if (response.messages.length) {
           lastTsRef.current = response.messages[response.messages.length - 1].createdAt;
@@ -122,10 +134,18 @@ export function MessagesPage() {
     };
 
     fetchThread(true);
-    const timer = window.setInterval(() => fetchThread(false), 4000);
+    // Rafraîchissement rapide quand la conversation est visible, aucun en arrière-plan.
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === 'visible') fetchThread(false);
+    }, 4000);
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') fetchThread(false);
+    };
+    document.addEventListener('visibilitychange', onVisible);
     return () => {
       active = false;
       window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVisible);
     };
   }, [conversationId, push, refresh, loadList]);
 
@@ -153,11 +173,13 @@ export function MessagesPage() {
 
   const send = async (event?: FormEvent) => {
     event?.preventDefault();
-    if (!conversationId || !draft.trim() || sending) return;
+    const text = draft.trim();
+    if (!conversationId || !text || sending) return;
     setSending(true);
+    // Le brouillon est vidé tout de suite (sensation d'instantané) et restauré en cas d'échec.
+    setDraft('');
     try {
-      const response = await api.sendMessage(conversationId, draft.trim());
-      setDraft('');
+      const response = await api.sendMessage(conversationId, text);
       setThread((current) => {
         if (!current) return current;
         if (current.messages.some((message) => message.id === response.message.id)) return current;
@@ -167,10 +189,12 @@ export function MessagesPage() {
       messageCountRef.current += 1;
       loadList(false);
     } catch (err) {
+      setDraft((current) => current || text);
       if (err instanceof ApiError && err.code === 'PREMIUM_REQUIRED') setUpgrade('messaging');
       else push('error', err instanceof ApiError ? err.message : 'Message non envoyé.');
     } finally {
       setSending(false);
+      composerRef.current?.focus();
     }
   };
 
@@ -211,6 +235,13 @@ export function MessagesPage() {
     }
   };
 
+  useEffect(() => {
+    const element = composerRef.current;
+    if (!element) return;
+    element.style.height = 'auto';
+    element.style.height = `${Math.min(element.scrollHeight, 160)}px`;
+  }, [draft]);
+
   const filtered = conversations.filter((conversation) => {
     if (!search.trim()) return true;
     const haystack = `${conversation.other.firstName} ${conversation.other.city} ${conversation.other.country}`.toLowerCase();
@@ -236,8 +267,14 @@ export function MessagesPage() {
       <div className={cx('messages-layout', !!conversationId && 'thread-open')}>
         <aside className="thread-list">
           <div className="thread-search">
-            <Search size={15} />
-            <input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Rechercher une conversation" />
+            <Search size={15} aria-hidden="true" />
+            <input
+              type="search"
+              value={search}
+              onChange={(event) => setSearch(event.target.value)}
+              placeholder="Rechercher une conversation"
+              aria-label="Rechercher une conversation"
+            />
           </div>
 
           {loadingList ? (
@@ -322,7 +359,10 @@ export function MessagesPage() {
                 <Link to={`/profil/${other.id}`} className="thread-head-profile">
                   <Avatar src={other.avatar} name={other.firstName} size="sm" online={other.online} />
                   <div>
-                    <strong>{other.firstName}{other.age ? `, ${other.age}` : ''} {other.verified && <VerifiedBadge compact />}</strong>
+                    <strong>
+                      {other.firstName}{other.age ? `, ${other.age}` : ''}{' '}
+                      {other.kycVerified ? <KycVerifiedBadge compact /> : other.verified && <VerifiedBadge compact />}
+                    </strong>
                     <span>{other.online ? 'En ligne' : lastSeen(other.lastActive)} · {other.city}</span>
                   </div>
                 </Link>
@@ -412,7 +452,7 @@ export function MessagesPage() {
                 </div>
               )}
 
-              <div className="thread-messages">
+              <div className="thread-messages" role="log" aria-live="polite" aria-label={`Conversation avec ${other.firstName}`}>
                 {thread.messages.length === 0 && (
                   <div className="thread-start">
                     <Avatar src={other.avatar} name={other.firstName} size="lg" />
@@ -446,9 +486,13 @@ export function MessagesPage() {
               {thread.canMessage ? (
                 <form className="composer" onSubmit={send}>
                   <textarea
+                    ref={composerRef}
                     value={draft}
                     onChange={(event) => setDraft(event.target.value)}
+                    aria-label={`Message pour ${other.firstName}`}
                     onKeyDown={(event) => {
+                      // Pas d'envoi pendant une composition IME (accents, claviers asiatiques, mobile).
+                      if (event.nativeEvent.isComposing) return;
                       if (event.key === 'Enter' && !event.shiftKey) {
                         event.preventDefault();
                         send();
@@ -459,7 +503,9 @@ export function MessagesPage() {
                     maxLength={2000}
                   />
                   <div className="composer-foot">
-                    <span>{draft.length}/2000 · Entrée pour envoyer</span>
+                    <span className={cx(draft.length > 1800 && 'composer-count-warn')}>
+                      {draft.length}/2000 · Entrée pour envoyer, Maj+Entrée pour aller à la ligne
+                    </span>
                     <button type="submit" className="composer-send" disabled={!draft.trim() || sending} aria-label="Envoyer">
                       <Send size={17} />
                     </button>
@@ -527,7 +573,7 @@ function MessageBubble({ message, premium }: { message: Message; premium: boolea
           {formatTime(message.createdAt)}
           {message.mine && premium && (
             <span className={cx('read-meta', message.readAt && 'is-read')}>
-              {message.readAt ? <><CheckCheck size={13} /> Lu</> : <><CheckCheck size={13} /> Envoyé</>}
+              {message.readAt ? <><CheckCheck size={13} aria-hidden="true" /> Lu</> : <><Check size={13} aria-hidden="true" /> Envoyé</>}
             </span>
           )}
         </span>

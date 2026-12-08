@@ -20,30 +20,30 @@ const navGroups = [
   {
     label: 'Pilotage',
     items: [
-      { to: '/admin', label: 'Tableau de bord', icon: LayoutDashboard, end: true },
-      { to: '/admin/membres', label: 'Membres', icon: UsersRound },
+      { to: '/admin', label: 'Tableau de bord', icon: LayoutDashboard, end: true, perm: 'dashboard.view' },
+      { to: '/admin/membres', label: 'Membres', icon: UsersRound, perm: 'users.view' },
     ],
   },
   {
     label: 'Communauté',
     items: [
-      { to: '/admin/moderation', label: 'Modération', icon: ShieldAlert },
-      { to: '/admin/verification', label: 'Vérification', icon: BadgeCheck },
-      { to: '/admin/rencontres', label: 'Rencontres', icon: HeartHandshake },
+      { to: '/admin/moderation', label: 'Modération', icon: ShieldAlert, perm: 'reports.view' },
+      { to: '/admin/verification', label: 'Vérification', icon: BadgeCheck, perm: 'kyc.review' },
+      { to: '/admin/rencontres', label: 'Rencontres', icon: HeartHandshake, perm: 'meets.view' },
     ],
   },
   {
     label: 'Finances',
     items: [
-      { to: '/admin/abonnements', label: 'Abonnements', icon: CreditCard },
+      { to: '/admin/abonnements', label: 'Abonnements', icon: CreditCard, perm: 'billing.view' },
     ],
   },
   {
     label: 'Système',
     items: [
-      { to: '/admin/communication', label: 'Communication', icon: Megaphone },
-      { to: '/admin/journal', label: 'Journal d’audit', icon: ScrollText },
-      { to: '/admin/administrateurs', label: 'Administrateurs', icon: UserCog },
+      { to: '/admin/communication', label: 'Communication', icon: Megaphone, perm: 'broadcast.send' },
+      { to: '/admin/journal', label: 'Journal d’audit', icon: ScrollText, perm: 'audit.view' },
+      { to: '/admin/administrateurs', label: 'Administrateurs', icon: UserCog, perm: 'admins.manage' },
     ],
   },
 ];
@@ -74,6 +74,13 @@ export function AdminLayout() {
 
   if (!admin) return null;
 
+  // Le serveur reste l'arbitre des droits ; le menu masque seulement ce qui serait refusé.
+  const allowed = (perm?: string) => {
+    if (!perm) return true;
+    if (perm === 'admins.manage') return admin.role === 'superadmin';
+    return !admin.permissions || admin.permissions.includes(perm);
+  };
+
   const handleLogout = () => {
     logout();
     navigate('/admin/connexion', { replace: true });
@@ -91,7 +98,10 @@ export function AdminLayout() {
         </Link>
 
         <nav className="adm-nav" aria-label="Navigation administration">
-          {navGroups.map((group) => (
+          {navGroups
+            .map((group) => ({ ...group, items: group.items.filter((item) => allowed(item.perm)) }))
+            .filter((group) => group.items.length > 0)
+            .map((group) => (
             <div key={group.label} className="adm-nav-group">
               <span className="adm-nav-label">{group.label}</span>
               {group.items.map(({ to, label, icon: Icon, end }) => (

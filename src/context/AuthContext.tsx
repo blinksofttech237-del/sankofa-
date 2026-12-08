@@ -7,7 +7,7 @@ interface AuthContextValue {
   loading: boolean;
   login: (email: string, password: string) => Promise<MeResponse>;
   register: (payload: RegisterPayload) => Promise<MeResponse>;
-  logout: () => void;
+  logout: (options?: { everywhere?: boolean }) => Promise<void>;
   refresh: () => Promise<MeResponse | null>;
   applyMe: (me: MeResponse) => void;
 }
@@ -57,7 +57,16 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     return response;
   }, []);
 
-  const logout = useCallback(() => {
+  const logout = useCallback(async (options: { everywhere?: boolean } = {}) => {
+    if (tokenStore.get()) {
+      // Le serveur marque le membre hors ligne (et révoque toutes les sessions si demandé).
+      // La déconnexion locale a lieu même si l'appel échoue.
+      try {
+        await api.logout(!!options.everywhere);
+      } catch {
+        // hors ligne : on déconnecte quand même cet appareil
+      }
+    }
     tokenStore.clear();
     setMe(null);
   }, []);

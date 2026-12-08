@@ -19,7 +19,7 @@ import { api, ApiError } from '../lib/api';
 import type { LikesReceivedResponse, MatchItem, Profile } from '../lib/types';
 import { cx, formatDate, planLabel, shortDayLabel, timeAgo } from '../lib/utils';
 import { Avatar } from '../components/Avatar';
-import { CompatRing, VerifiedBadge } from '../components/Badges';
+import { CompatRing, KycVerifiedBadge, VerifiedBadge } from '../components/Badges';
 import { EmptyState } from '../components/EmptyState';
 import { MatchModal } from '../components/MatchModal';
 import { UpgradeDialog } from '../components/UpgradeDialog';
@@ -191,7 +191,7 @@ export function MatchesPage() {
                         <div className="like-card-body">
                           <strong>
                             {initialsName}, {item.age}
-                            {item.verified && <VerifiedBadge compact />}
+                            {item.kycVerified ? <KycVerifiedBadge compact /> : item.verified && <VerifiedBadge compact />}
                           </strong>
                           {isLocked ? (
                             <>
@@ -246,7 +246,10 @@ export function MatchesPage() {
                         {item.matched && <span className="like-matched"><Check size={12} /> Match</span>}
                       </div>
                       <div className="like-card-body">
-                        <strong>{item.firstName}, {item.age}{item.verified && <VerifiedBadge compact />}</strong>
+                        <strong>
+                          {item.firstName}, {item.age}
+                          {item.kycVerified ? <KycVerifiedBadge compact /> : item.verified && <VerifiedBadge compact />}
+                        </strong>
                         <span className="like-loc">{item.city}, {item.country}</span>
                         <span className="like-time">Liké {timeAgo(item.likedAt)}</span>
                         <div className="like-actions">
@@ -288,7 +291,7 @@ export function MatchesPage() {
                       <div className="match-row-body">
                         <Link to={`/profil/${item.profile.id}`} className="match-row-name">
                           <strong>{item.profile.firstName}, {item.profile.age}</strong>
-                          {item.profile.verified && <VerifiedBadge compact />}
+                          {item.profile.kycVerified ? <KycVerifiedBadge compact /> : item.profile.verified && <VerifiedBadge compact />}
                         </Link>
                         <span className="match-row-meta">
                           Match il y a {formatDate(item.matchedAt, { month: 'long', year: 'numeric' })}

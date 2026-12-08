@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
-import { useNavigate, useSearchParams } from 'react-router-dom';
+import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import {
   Ban,
   BadgeCheck,
@@ -15,16 +15,19 @@ import {
   LockKeyhole,
   Mail,
   MapPin,
+  RefreshCw,
   Save,
   ShieldCheck,
   SlidersHorizontal,
+  Smartphone,
   Star,
   Trash2,
   UserRound,
+  MonitorSmartphone,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
-import { api, ApiError } from '../lib/api';
+import { api, ApiError, tokenStore } from '../lib/api';
 import type { AppConfig, BillingResponse, Profile } from '../lib/types';
 import {
   cx,
@@ -33,9 +36,11 @@ import {
   formatMoney,
   planLabel,
   timeAgo,
+  passwordIssue,
 } from '../lib/utils';
+import { PasswordStrength } from '../components/PasswordStrength';
 import { Avatar } from '../components/Avatar';
-import { PlanBadge, VerifiedBadge } from '../components/Badges';
+import { KycVerifiedBadge, PlanBadge, VerifiedBadge } from '../components/Badges';
 import { KycPanel } from '../components/KycPanel';
 import { Modal } from '../components/Modal';
 import { UpgradeDialog } from '../components/UpgradeDialog';
@@ -57,6 +62,35 @@ const childrenOptions = ['Pas d’enfants', 'Des enfants', 'Préfère ne pas dir
 const smokingOptions = ['Jamais', 'Occasionnellement', 'Régulièrement', 'En train d’arrêter'];
 const drinkingOptions = ['Jamais', 'Occasionnellement', 'Socialement', 'Régulièrement'];
 const heightOptions = Array.from({ length: 71 }, (_, i) => 150 + i);
+const MAX_GALLERY_PHOTOS = 3;
+
+async function preparePhoto(file: File): Promise<string> {
+  const bitmap = await createImageBitmap(file);
+  const scale = Math.min(1, 1600 / Math.max(bitmap.width, bitmap.height));
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.max(1, Math.round(bitmap.width * scale));
+  canvas.height = Math.max(1, Math.round(bitmap.height * scale));
+  const context = canvas.getContext('2d');
+  if (!context) throw new Error('Traitement de l’image indisponible.');
+  context.fillStyle = '#fff';
+  context.fillRect(0, 0, canvas.width, canvas.height);
+  context.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+  bitmap.close();
+  return canvas.toDataURL('image/jpeg', 0.85);
+}
+
+const BILLING_STATUS_LABELS: Record<string, string> = {
+  paid: 'Payé',
+  pending: 'En attente',
+  rejected: 'Refusé',
+  expired: 'Expiré',
+};
+
+function billingStatusClass(status: string) {
+  if (status === 'paid') return 'status-paid';
+  if (status === 'pending') return 'status-pending';
+  return 'status-failed';
+}
 
 interface ProfileForm {
   firstName: string;
@@ -102,6 +136,34 @@ function formFromProfile(profile: Profile): ProfileForm {
   };
 }
 
+function SessionsCard({ onSignOutEverywhere }: { onSignOutEverywhere: () => Promise<void> }) {
+  const [pending, setPending] = useState(false);
+  return (
+    <div className="settings-subsection">
+      <h3><MonitorSmartphone size={17} /> Appareils connectés</h3>
+      <p className="muted">
+        Un téléphone perdu, un ordinateur partagé ? Déconnectez toutes les sessions ouvertes, y compris celle-ci.
+        Changer de mot de passe déconnecte aussi automatiquement vos autres appareils.
+      </p>
+      <button
+        type="button"
+        className="btn btn-outline btn-sm"
+        disabled={pending}
+        onClick={async () => {
+          setPending(true);
+          try {
+            await onSignOutEverywhere();
+          } finally {
+            setPending(false);
+          }
+        }}
+      >
+        {pending ? 'Déconnexion…' : 'Déconnecter tous mes appareils'}
+      </button>
+    </div>
+  );
+}
+
 export function SettingsPage() {
   const { me, refresh, applyMe, logout } = useAuth();
   const { push } = useToast();
@@ -116,12 +178,15 @@ export function SettingsPage() {
   const [formError, setFormError] = useState('');
   const [uploading, setUploading] = useState(false);
   const [photoToDelete, setPhotoToDelete] = useState<string | null>(null);
+  const [photoToReplace, setPhotoToReplace] = useState<string | null>(null);
   const [blocks, setBlocks] = useState<Profile[]>([]);
   const [billing, setBilling] = useState<BillingResponse | null>(null);
   const [upgradeOpen, setUpgradeOpen] = useState(false);
   const [downgradeOpen, setDowngradeOpen] = useState(false);
   const [deleteOpen, setDeleteOpen] = useState(false);
   const [deleteConfirm, setDeleteConfirm] = useState('');
+  const [deletePassword, setDeletePassword] = useState('');
+  const [deleteError, setDeleteError] = useState('');
   const [deletePending, setDeletePending] = useState(false);
   const fileRef = useRef<HTMLInputElement | null>(null);
 
@@ -210,36 +275,36 @@ export function SettingsPage() {
     }
   };
 
-  const onUpload = (event: ChangeEvent<HTMLInputElement>) => {
+  const pickPhoto = (replace?: string) => {
+    setPhotoToReplace(replace ?? null);
+    fileRef.current?.click();
+  };
+
+  const onUpload = async (event: ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
     event.target.value = '';
+    const replacing = photoToReplace;
+    setPhotoToReplace(null);
     if (!file) return;
     if (!['image/png', 'image/jpeg', 'image/webp'].includes(file.type)) {
       push('error', 'Formats acceptés : PNG, JPEG ou WebP.');
       return;
     }
-    if (file.size > 6 * 1024 * 1024) {
-      push('error', 'L’image dépasse 6 Mo.');
+    if (file.size > 20 * 1024 * 1024) {
+      push('error', 'L’image source dépasse 20 Mo.');
       return;
     }
     setUploading(true);
-    const reader = new FileReader();
-    reader.onload = async () => {
-      try {
-        await api.uploadPhoto(String(reader.result));
-        await refresh();
-        push('success', 'Photo ajoutée à votre galerie.');
-      } catch (err) {
-        push('error', err instanceof ApiError ? err.message : 'Ajout de photo impossible.');
-      } finally {
-        setUploading(false);
-      }
-    };
-    reader.onerror = () => {
+    try {
+      const dataUrl = await preparePhoto(file);
+      await api.uploadPhoto(dataUrl, replacing ?? undefined);
+      await refresh();
+      push('success', replacing ? 'Photo remplacée.' : 'Photo ajoutée à votre galerie.');
+    } catch (err) {
+      push('error', err instanceof ApiError ? err.message : 'Mise à jour de la photo impossible.');
+    } finally {
       setUploading(false);
-      push('error', 'Lecture du fichier impossible.');
-    };
-    reader.readAsDataURL(file);
+    }
   };
 
   const confirmDeletePhoto = async () => {
@@ -311,29 +376,21 @@ export function SettingsPage() {
   const changePassword = async (event: FormEvent) => {
     event.preventDefault();
     setPasswordError('');
-    if (passwords.next.length < 8) return setPasswordError('Le nouveau mot de passe doit contenir au moins 8 caractères.');
+    if (!passwords.current) return setPasswordError('Indiquez votre mot de passe actuel.');
+    const issue = passwordIssue(passwords.next);
+    if (issue) return setPasswordError(`Nouveau mot de passe : ${issue.toLowerCase()}`);
     if (passwords.next !== passwords.confirm) return setPasswordError('Les deux mots de passe ne correspondent pas.');
     setPasswordPending(true);
     try {
-      await api.changePassword(passwords.current, passwords.next);
+      const response = await api.changePassword(passwords.current, passwords.next);
+      // Le serveur a révoqué les anciennes sessions : on garde celle-ci avec le nouveau jeton.
+      if (response.token) tokenStore.set(response.token);
       setPasswords({ current: '', next: '', confirm: '' });
-      push('success', 'Mot de passe modifié.');
+      push('success', 'Mot de passe modifié. Vos autres appareils ont été déconnectés.');
     } catch (err) {
       setPasswordError(err instanceof ApiError ? err.message : 'Modification impossible.');
     } finally {
       setPasswordPending(false);
-    }
-  };
-
-  const toggleAutoRenew = async (value: boolean) => {
-    if (!me) return;
-    applyMe({ ...me, user: { ...me.user, autoRenew: value } });
-    try {
-      await api.setAutoRenew(value);
-      push('success', value ? 'Renouvellement activé.' : 'Renouvellement désactivé.');
-    } catch {
-      applyMe({ ...me, user: { ...me.user, autoRenew: !value } });
-      push('error', 'Action impossible.');
     }
   };
 
@@ -350,18 +407,26 @@ export function SettingsPage() {
   };
 
   const deleteAccount = async () => {
-    if (deleteConfirm.trim().toUpperCase() !== 'SUPPRIMER') return;
+    if (deleteConfirm.trim().toUpperCase() !== 'SUPPRIMER' || !deletePassword) return;
     setDeletePending(true);
+    setDeleteError('');
     try {
-      await api.deleteAccount();
-      logout();
+      await api.deleteAccount(deletePassword);
+      tokenStore.clear();
+      await logout();
       navigate('/', { replace: true });
-      push('success', 'Votre compte de démonstration a été supprimé.');
-    } catch {
-      push('error', 'Suppression impossible.');
+      push('success', 'Votre compte a été supprimé. Merci d’avoir fait partie de Sankofa.');
+    } catch (err) {
+      setDeleteError(err instanceof ApiError ? err.message : 'Suppression impossible.');
     } finally {
       setDeletePending(false);
     }
+  };
+
+  const signOutEverywhere = async () => {
+    await logout({ everywhere: true });
+    navigate('/connexion', { replace: true });
+    push('success', 'Toutes vos sessions ont été fermées.');
   };
 
   if (!me || !profile || !user || !form) {
@@ -429,7 +494,7 @@ export function SettingsPage() {
                 <div>
                   <strong>{form.firstName || 'Votre prénom'}, {profile.age} ans</strong>
                   <span><MapPin size={13} /> {form.city}, {form.country}</span>
-                  {profile.verified && <VerifiedBadge />}
+                  {profile.kycVerified ? <KycVerifiedBadge /> : profile.verified && <VerifiedBadge />}
                   <button type="button" className="link-btn" onClick={() => setTab('photos')}>
                     <Images size={13} /> Changer la photo
                   </button>
@@ -596,9 +661,14 @@ export function SettingsPage() {
               <header className="settings-section-head">
                 <div>
                   <h2>Photos</h2>
-                  <p>Jusqu’à 6 photos. La première est votre photo principale.</p>
+                  <p>Jusqu’à 3 photos. La première est votre photo principale.</p>
                 </div>
-                <button type="button" className="btn btn-primary btn-sm" onClick={() => fileRef.current?.click()} disabled={uploading}>
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  onClick={() => pickPhoto()}
+                  disabled={uploading || photos.length >= MAX_GALLERY_PHOTOS}
+                >
                   <ImagePlus size={15} /> {uploading ? 'Ajout…' : 'Ajouter une photo'}
                 </button>
                 <input ref={fileRef} type="file" accept="image/png,image/jpeg,image/webp" hidden onChange={onUpload} />
@@ -617,6 +687,15 @@ export function SettingsPage() {
                       )}
                       <button
                         type="button"
+                        className="photo-btn"
+                        onClick={() => pickPhoto(photo)}
+                        disabled={uploading}
+                        aria-label="Remplacer la photo"
+                      >
+                        <RefreshCw size={14} />
+                      </button>
+                      <button
+                        type="button"
                         className="photo-btn danger"
                         onClick={() => setPhotoToDelete(photo)}
                         aria-label="Supprimer la photo"
@@ -626,11 +705,11 @@ export function SettingsPage() {
                     </div>
                   </div>
                 ))}
-                {photos.length < 6 && (
-                  <button type="button" className="photo-add" onClick={() => fileRef.current?.click()} disabled={uploading}>
+                {photos.length < MAX_GALLERY_PHOTOS && (
+                  <button type="button" className="photo-add" onClick={() => pickPhoto()} disabled={uploading}>
                     <ImagePlus size={22} />
                     <span>{uploading ? 'Ajout en cours…' : 'Ajouter une photo'}</span>
-                    <em>PNG, JPEG ou WebP · 6 Mo max</em>
+                    <em>PNG, JPEG ou WebP · 20 Mo max</em>
                   </button>
                 )}
               </div>
@@ -655,7 +734,7 @@ export function SettingsPage() {
               </div>
 
               <p className="settings-note">
-                <ShieldCheck size={15} /> Les photos uploadées sont stockées localement pour cette démonstration et ne
+                <ShieldCheck size={15} /> Les photos uploadées sont enregistrées dans votre profil pour cette démonstration et ne
                 sont pas modérées par une équipe réelle.
               </p>
             </section>
@@ -844,7 +923,10 @@ export function SettingsPage() {
                       value={passwords.next}
                       onChange={(event) => setPasswords((current) => ({ ...current, next: event.target.value }))}
                       autoComplete="new-password"
+                      aria-describedby="settings-pw-strength"
+                      maxLength={72}
                     />
+                    <PasswordStrength password={passwords.next} id="settings-pw-strength" />
                   </label>
                   <label className="field">
                     <span>Confirmer</span>
@@ -883,6 +965,8 @@ export function SettingsPage() {
                 )}
               </div>
 
+              <SessionsCard onSignOutEverywhere={signOutEverywhere} />
+
               <div className="settings-subsection danger-zone">
                 <h3><Trash2 size={17} /> Supprimer mon compte</h3>
                 <p>
@@ -901,9 +985,9 @@ export function SettingsPage() {
               <header className="settings-section-head">
                 <div>
                   <h2>Abonnement</h2>
-                  <p>Votre formule, son renouvellement et vos paiements.</p>
+                  <p>Votre formule et vos paiements Mobile Money.</p>
                 </div>
-                <a href="/tarifs" className="btn btn-gold btn-sm"><Crown size={15} /> Voir les offres</a>
+                <Link to="/tarifs" className="btn btn-gold btn-sm"><Crown size={15} /> Voir les offres</Link>
               </header>
 
               <div className="subscription-card">
@@ -922,11 +1006,9 @@ export function SettingsPage() {
                   </span>
                 </div>
                 {user.plan !== 'free' && (
-                  <label className="switch-row subscription-renew">
-                    <span>Renouvellement automatique</span>
-                    <input type="checkbox" checked={user.autoRenew} onChange={(event) => toggleAutoRenew(event.target.checked)} />
-                    <span className="switch" />
-                  </label>
+                  <span className="subscription-renew-note">
+                    <Smartphone size={15} /> Paiement Mobile Money · sans reconduction automatique
+                  </span>
                 )}
               </div>
 
@@ -935,7 +1017,7 @@ export function SettingsPage() {
                   <Crown size={22} />
                   <div>
                     <strong>Débloquez les likes reçus et la messagerie illimitée.</strong>
-                    <span>Gold dès 2 $/mois, débités automatiquement chaque mois. Sans engagement.</span>
+                    <span>Gold dès 2 $/mois (1 500 FCFA), payable par Mobile Money. Sans engagement.</span>
                   </div>
                   <a href="/tarifs" className="btn btn-gold">Découvrir Gold</a>
                 </div>
@@ -951,21 +1033,31 @@ export function SettingsPage() {
               <div className="settings-subsection">
                 <h3>Historique de facturation</h3>
                 {!billing || billing.history.length === 0 ? (
-                  <p className="muted">Aucun paiement simulé pour le moment.</p>
+                  <p className="muted">Aucun paiement Mobile Money pour le moment.</p>
                 ) : (
                   <div className="table-wrap">
                     <table className="table">
                       <thead><tr><th>Date</th><th>Formule</th><th>Durée</th><th>Montant</th><th>Statut</th></tr></thead>
                       <tbody>
-                        {billing.history.map((record) => (
-                          <tr key={record.id}>
-                            <td>{formatDate(record.createdAt)}</td>
-                            <td>{planLabel(record.plan)}</td>
-                            <td>{record.months} mois</td>
-                            <td>{formatMoney(record.amount, record.currency)}</td>
-                            <td><span className="status-paid">Payé</span></td>
-                          </tr>
-                        ))}
+                        {billing.history.map((record) => {
+                          const displayed =
+                            record.providerAmount != null && record.providerCurrency
+                              ? formatMoney(record.providerAmount, record.providerCurrency)
+                              : formatMoney(record.amount, record.currency);
+                          return (
+                            <tr key={record.id}>
+                              <td>{formatDate(record.createdAt)}</td>
+                              <td>{planLabel(record.plan)}</td>
+                              <td>{record.months} mois</td>
+                              <td>{displayed}</td>
+                              <td>
+                                <span className={billingStatusClass(record.status)}>
+                                  {BILLING_STATUS_LABELS[record.status] ?? record.status}
+                                </span>
+                              </td>
+                            </tr>
+                          );
+                        })}
                       </tbody>
                     </table>
                   </div>
@@ -973,8 +1065,8 @@ export function SettingsPage() {
               </div>
 
               <p className="settings-note">
-                <ShieldCheck size={15} /> Aucune donnée bancaire réelle n’est collectée. Les abonnements et montants
-                sont fictifs.
+                <ShieldCheck size={15} /> Paiements sécurisés via SebPay Mobile Money. Aucune donnée de carte bancaire
+                n’est collectée.
               </p>
             </section>
           )}
@@ -996,7 +1088,7 @@ export function SettingsPage() {
         <h2>Revenir à Standard ?</h2>
         <p className="modal-text">
           Vous perdrez immédiatement l’accès aux likes reçus, à la messagerie illimitée et aux filtres avancés.
-          Cette action n’entraîne aucun remboursement (simulation).
+          Cette action n’entraîne aucun remboursement.
         </p>
         <div className="modal-actions">
           <button type="button" className="btn btn-ghost" onClick={() => setDowngradeOpen(false)}>Annuler</button>
@@ -1004,15 +1096,40 @@ export function SettingsPage() {
         </div>
       </Modal>
 
-      <Modal open={deleteOpen} onClose={() => !deletePending && setDeleteOpen(false)} size="sm">
+      <Modal
+        open={deleteOpen}
+        onClose={() => {
+          if (deletePending) return;
+          setDeleteOpen(false);
+          setDeletePassword('');
+          setDeleteConfirm('');
+          setDeleteError('');
+        }}
+        size="sm"
+      >
         <h2>Supprimer définitivement mon compte</h2>
         <p className="modal-text">
-          Toutes vos données de démonstration seront effacées : profil, photos, likes, matchs et conversations.
-          Tapez <strong>SUPPRIMER</strong> pour confirmer.
+          Toutes vos données seront effacées : profil, photos, likes, matchs, conversations et pièces d’identité.
+          Cette action est irréversible. Tapez <strong>SUPPRIMER</strong> et confirmez avec votre mot de passe.
         </p>
+        {deleteError && <div className="form-alert" role="alert">{deleteError}</div>}
         <label className="field">
           <span>Confirmation</span>
-          <input value={deleteConfirm} onChange={(event) => setDeleteConfirm(event.target.value)} placeholder="SUPPRIMER" />
+          <input
+            value={deleteConfirm}
+            onChange={(event) => setDeleteConfirm(event.target.value)}
+            placeholder="SUPPRIMER"
+            autoComplete="off"
+          />
+        </label>
+        <label className="field">
+          <span>Mot de passe</span>
+          <input
+            type="password"
+            value={deletePassword}
+            onChange={(event) => setDeletePassword(event.target.value)}
+            autoComplete="current-password"
+          />
         </label>
         <div className="modal-actions">
           <button type="button" className="btn btn-ghost" onClick={() => setDeleteOpen(false)} disabled={deletePending}>
@@ -1022,7 +1139,7 @@ export function SettingsPage() {
             type="button"
             className="btn btn-danger"
             onClick={deleteAccount}
-            disabled={deletePending || deleteConfirm.trim().toUpperCase() !== 'SUPPRIMER'}
+            disabled={deletePending || !deletePassword || deleteConfirm.trim().toUpperCase() !== 'SUPPRIMER'}
           >
             <Trash2 size={15} /> {deletePending ? 'Suppression…' : 'Supprimer mon compte'}
           </button>

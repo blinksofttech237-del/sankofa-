@@ -12,11 +12,12 @@ import {
   Settings,
   Sparkles,
   UserRound,
+  WifiOff,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { Logo } from './Logo';
 import { Avatar } from './Avatar';
-import { PlanBadge } from './Badges';
+import { KycVerifiedBadge, PlanBadge } from './Badges';
 import { cx, planLabel } from '../lib/utils';
 
 const pageMeta: Record<string, { title: string; subtitle: string }> = {
@@ -35,6 +36,21 @@ function metaFor(pathname: string) {
   return { title: 'Sankofa', subtitle: 'Des rencontres, partout dans le monde.' };
 }
 
+function useOnlineStatus() {
+  const [online, setOnline] = useState(() => (typeof navigator === 'undefined' ? true : navigator.onLine !== false));
+  useEffect(() => {
+    const up = () => setOnline(true);
+    const down = () => setOnline(false);
+    window.addEventListener('online', up);
+    window.addEventListener('offline', down);
+    return () => {
+      window.removeEventListener('online', up);
+      window.removeEventListener('offline', down);
+    };
+  }, []);
+  return online;
+}
+
 export function AppShell({ children }: { children?: ReactNode }) {
   const { me, logout, refresh } = useAuth();
   const location = useLocation();
@@ -44,15 +60,31 @@ export function AppShell({ children }: { children?: ReactNode }) {
   const menuRef = useRef<HTMLDivElement>(null);
   const meta = metaFor(location.pathname);
 
+  const online = useOnlineStatus();
+
   useEffect(() => {
-    const timer = window.setInterval(() => refresh(), 30000);
+    // Pas de requêtes inutiles quand l'onglet est en arrière-plan.
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === 'visible') refresh();
+    }, 30000);
     const onFocus = () => refresh();
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') refresh();
+    };
     window.addEventListener('focus', onFocus);
+    document.addEventListener('visibilitychange', onVisible);
     return () => {
       window.clearInterval(timer);
       window.removeEventListener('focus', onFocus);
+      document.removeEventListener('visibilitychange', onVisible);
     };
   }, [refresh]);
+
+  // Titre d'onglet explicite, avec le nombre d'éléments non lus.
+  const unreadTotal = (me?.stats.unreadMessages ?? 0) + (me?.stats.unreadNotifications ?? 0);
+  useEffect(() => {
+    document.title = `${unreadTotal > 0 ? `(${unreadTotal}) ` : ''}${meta.title} · Sankofa`;
+  }, [meta.title, unreadTotal]);
 
   useEffect(() => {
     refresh();
@@ -66,8 +98,15 @@ export function AppShell({ children }: { children?: ReactNode }) {
     const onClick = (event: MouseEvent) => {
       if (menuRef.current && !menuRef.current.contains(event.target as Node)) setMenuOpen(false);
     };
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setMenuOpen(false);
+    };
     document.addEventListener('mousedown', onClick);
-    return () => document.removeEventListener('mousedown', onClick);
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('mousedown', onClick);
+      document.removeEventListener('keydown', onKey);
+    };
   }, []);
 
   if (!me) return null;
@@ -86,13 +125,20 @@ export function AppShell({ children }: { children?: ReactNode }) {
     navigate(value ? `/decouvrir?q=${encodeURIComponent(value)}` : '/decouvrir');
   };
 
-  const handleLogout = () => {
-    logout();
-    navigate('/');
+  const handleLogout = async () => {
+    setMenuOpen(false);
+    await logout();
+    navigate('/', { replace: true });
   };
 
   return (
     <div className="shell">
+      <a href="#contenu" className="skip-link">Aller au contenu principal</a>
+      {!online && (
+        <div className="offline-banner" role="status">
+          <WifiOff size={15} aria-hidden="true" /> Vous êtes hors ligne. Les nouveaux messages s’afficheront dès le retour de la connexion.
+        </div>
+      )}
       <aside className="sidebar">
         <div className="side-brand">
           <Logo variant="light" to="/decouvrir" />
@@ -149,7 +195,10 @@ export function AppShell({ children }: { children?: ReactNode }) {
             <Link to={`/profil/${me.profile.id}`} className="side-user-link">
               <Avatar src={me.profile.avatar} name={me.profile.firstName} size="sm" online />
               <span className="side-user-info">
-                <strong>{me.profile.firstName}</strong>
+                <strong>
+                  {me.profile.firstName}
+                  {me.profile.kycVerified && <KycVerifiedBadge compact />}
+                </strong>
                 <span>{planLabel(me.user.plan)}</span>
               </span>
             </Link>
@@ -199,7 +248,14 @@ export function AppShell({ children }: { children?: ReactNode }) {
             </Link>
 
             <div className="user-menu" ref={menuRef}>
-              <button type="button" className="user-chip" onClick={() => setMenuOpen((open) => !open)} aria-expanded={menuOpen}>
+              <button
+                type="button"
+                className="user-chip"
+                onClick={() => setMenuOpen((open) => !open)}
+                aria-expanded={menuOpen}
+                aria-haspopup="menu"
+                aria-label="Menu du compte"
+              >
                 <Avatar src={me.profile.avatar} name={me.profile.firstName} size="sm" />
                 <ChevronDown size={15} />
               </button>
@@ -208,7 +264,10 @@ export function AppShell({ children }: { children?: ReactNode }) {
                   <div className="user-dropdown-head">
                     <Avatar src={me.profile.avatar} name={me.profile.firstName} size="md" />
                     <div>
-                      <strong>{me.profile.firstName}</strong>
+                      <strong>
+                        {me.profile.firstName}
+                        {me.profile.kycVerified && <KycVerifiedBadge compact />}
+                      </strong>
                       <span>{me.user.email}</span>
                     </div>
                   </div>
@@ -222,7 +281,7 @@ export function AppShell({ children }: { children?: ReactNode }) {
           </div>
         </header>
 
-        <main className="page">{children ?? <Outlet />}</main>
+        <main className="page" id="contenu" tabIndex={-1}>{children ?? <Outlet />}</main>
       </div>
 
       <nav className="mobile-nav" aria-label="Navigation mobile">

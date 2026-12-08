@@ -2,7 +2,7 @@ import { Link } from 'react-router-dom';
 import { Heart, MapPin, Star, X } from 'lucide-react';
 import type { Profile } from '../lib/types';
 import { lastActiveLabel, cx } from '../lib/utils';
-import { CompatRing, PlanBadge, VerifiedBadge } from './Badges';
+import { CompatRing, KycVerifiedBadge, PlanBadge, VerifiedBadge } from './Badges';
 
 interface ProfileCardProps {
   profile: Profile;
@@ -33,7 +33,7 @@ export function ProfileCard({ profile, onLike, onPass, onSuper, showSuper, busy 
           <span className="pc-caption">
             <span className="pc-name">
               {profile.firstName}, {profile.age}
-              {profile.verified && <VerifiedBadge compact />}
+              {profile.kycVerified ? <KycVerifiedBadge compact /> : profile.verified && <VerifiedBadge compact />}
               <PlanBadge plan={profile.plan} />
             </span>
             <span className="pc-location">

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
-import { CreditCard, Crown, RefreshCw, TrendingUp, Users } from 'lucide-react';
+import { CreditCard, Crown, Smartphone, TrendingUp, Users } from 'lucide-react';
 import { adminApi, type Pagination } from './api';
+import { formatMoney } from '../lib/utils';
 import {
   EmptyState,
   Kpi,
@@ -14,6 +15,13 @@ import {
 } from './ui';
 
 type Subscriptions = Awaited<ReturnType<typeof adminApi.subscriptions>>;
+
+const STATUS_LABELS: Record<string, string> = {
+  paid: 'Payé',
+  pending: 'En attente',
+  rejected: 'Refusé',
+  expired: 'Expiré',
+};
 
 export function SubscriptionsPage() {
   const [data, setData] = useState<Subscriptions | null>(null);
@@ -50,7 +58,13 @@ export function SubscriptionsPage() {
         <section className="adm-kpi-grid adm-kpi-grid-4">
           <Kpi label="Revenus cumulés" value={formatUsd(stats.revenue)} hint={`${stats.payments} paiements`} icon={TrendingUp} tone="forest" />
           <Kpi label="Membres premium" value={String(stats.premium)} hint="Gold & Platinum actifs" icon={Crown} tone="gold" />
-          <Kpi label="Renouvellement auto" value={String(stats.autoRenew)} hint="Abonnements reconduits" icon={RefreshCw} tone="clay" />
+          <Kpi
+            label="Paiements Mobile Money"
+            value={String(stats.sebpayPayments)}
+            hint={`${stats.pendingCheckouts} session${stats.pendingCheckouts > 1 ? 's' : ''} en attente`}
+            icon={Smartphone}
+            tone="clay"
+          />
           <Kpi
             label="Panier moyen"
             value={formatUsd(stats.payments ? stats.revenue / stats.payments : 0)}
@@ -112,8 +126,18 @@ export function SubscriptionsPage() {
                     <td><MemberCell name={row.user.name} avatar={row.user.avatar} email={row.user.email} /></td>
                     <td><PlanPill plan={row.plan} /></td>
                     <td>{row.months} mois</td>
-                    <td className="adm-cell-strong">{formatUsd(row.amount)}</td>
-                    <td><Pill tone={row.status === 'paid' ? 'success' : 'warn'}>{row.status === 'paid' ? 'Payé' : row.status}</Pill></td>
+                    <td className="adm-cell-strong">
+                      {row.providerAmount != null && row.providerCurrency
+                        ? formatMoney(row.providerAmount, row.providerCurrency)
+                        : formatUsd(row.amount)}
+                    </td>
+                    <td>
+                      <Pill
+                        tone={row.status === 'paid' ? 'success' : row.status === 'pending' ? 'warn' : 'danger'}
+                      >
+                        {STATUS_LABELS[row.status] ?? row.status}
+                      </Pill>
+                    </td>
                     <td className="adm-cell-muted">{formatDateTime(row.createdAt)}</td>
                   </tr>
                 ))}

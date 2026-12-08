@@ -30,7 +30,7 @@ import { useToast } from '../context/ToastContext';
 import { api, ApiError } from '../lib/api';
 import type { KycDetail, KycDocType, KycResponse, KycSubmitPayload, Profile } from '../lib/types';
 import { ageFromBirthdate, cx, formatDate, formatShortDate } from '../lib/utils';
-import { VerifiedBadge } from './Badges';
+import { KycVerifiedBadge } from './Badges';
 import { Modal } from './Modal';
 
 type DocKind = 'front' | 'back' | 'selfie';
@@ -57,6 +57,31 @@ function readAsDataUrl(file: File): Promise<string> {
     reader.onerror = () => reject(new Error('Lecture du fichier impossible.'));
     reader.readAsDataURL(file);
   });
+}
+
+const MAX_KYC_EDGE = 1600;
+
+async function prepareKycImage(file: File): Promise<string> {
+  if (file.type === 'image/png' && file.size <= 900 * 1024) return readAsDataUrl(file);
+  try {
+    const bitmap = await createImageBitmap(file);
+    const scale = Math.min(1, MAX_KYC_EDGE / Math.max(bitmap.width, bitmap.height));
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.round(bitmap.width * scale));
+    canvas.height = Math.max(1, Math.round(bitmap.height * scale));
+    const context = canvas.getContext('2d');
+    if (!context) {
+      bitmap.close();
+      return readAsDataUrl(file);
+    }
+    context.fillStyle = '#ffffff';
+    context.fillRect(0, 0, canvas.width, canvas.height);
+    context.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+    bitmap.close();
+    return canvas.toDataURL('image/jpeg', 0.82);
+  } catch {
+    return readAsDataUrl(file);
+  }
 }
 
 interface UploadTileProps {
@@ -89,7 +114,7 @@ function UploadTile({ label, hint, icon: Icon, value, required, onChange, onClea
     setError('');
     setBusy(true);
     try {
-      onChange(await readAsDataUrl(file));
+      onChange(await prepareKycImage(file));
     } catch {
       setError('Lecture du fichier impossible.');
     } finally {
@@ -297,7 +322,9 @@ export function KycPanel({ countries, profile }: KycPanelProps) {
     };
     try {
       const response = await api.submitKyc(payload);
-      setData((current) => (current ? { ...current, kyc: response.kyc, detail: response.detail, verified: false } : current));
+      setData((current) => (
+        current ? { ...current, kyc: response.kyc, detail: response.detail, verified: false, kycVerified: false } : current
+      ));
       await refresh();
       push('success', 'Demande envoyée. Notre équipe examine votre document.');
       setWizard(false);
@@ -352,7 +379,7 @@ export function KycPanel({ countries, profile }: KycPanelProps) {
         <h2>Vérification d’identité</h2>
         <p>Confirmez qui vous êtes pour obtenir le badge vérifié et rassurer vos matchs.</p>
       </div>
-      {status === 'approved' && <VerifiedBadge />}
+      {status === 'approved' && <KycVerifiedBadge />}
     </header>
   );
 
@@ -543,7 +570,7 @@ export function KycPanel({ countries, profile }: KycPanelProps) {
             <div>
               <strong>Passez au profil vérifié</strong>
               <p>
-                Une pièce d’identité suffit. Le badge <VerifiedBadge compact /> apparaît sur votre profil et vos
+                Une pièce d’identité suffit. Le badge <KycVerifiedBadge compact /> apparaît sur votre profil et vos
                 conversations : les membres savent qu’ils parlent à une vraie personne.
               </p>
             </div>
@@ -603,7 +630,7 @@ export function KycPanel({ countries, profile }: KycPanelProps) {
                 Le badge vérifié est actif sur votre profil.
               </span>
             </div>
-            <VerifiedBadge />
+            <KycVerifiedBadge />
           </div>
           {detail && (
             <div className="kyc-submitted">

@@ -25,6 +25,7 @@ import {
   meetUserLabel,
 } from './ui';
 import { useToast } from '../context/ToastContext';
+import { useCan } from './AdminAuthContext';
 import { cx } from '../lib/utils';
 
 const plans = ['', 'free', 'gold', 'platinum'];
@@ -208,6 +209,7 @@ function UserDrawer({
   const [plan, setPlan] = useState('free');
   const [months, setMonths] = useState('1');
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const can = useCan();
 
   const load = useCallback(async () => {
     try {
@@ -273,7 +275,6 @@ function UserDrawer({
                 <PlanPill plan={user.plan} />
                 {user.suspendedAt ? <Pill tone="danger">Suspendu</Pill> : <Pill tone="success">Actif</Pill>}
                 {profile?.verified && <Pill tone="info">Vérifié</Pill>}
-                {user.autoRenew && user.plan !== 'free' && <Pill tone="neutral">Renouvellement auto</Pill>}
               </div>
               <dl className="adm-mini-stats">
                 <div><dt>Rencontres</dt><dd>{detail.meets.length}</dd></div>
@@ -325,7 +326,7 @@ function UserDrawer({
                 <div className="adm-inline-kpis">
                   <div><span>Revenus abonnement</span><strong>{formatUsd(detail.billing.reduce((sum, row) => sum + row.amount, 0))}</strong></div>
                   <div><span>Paiements</span><strong>{detail.billing.length}</strong></div>
-                  <div><span>Débit automatique</span><strong>{user.autoRenew && user.plan !== 'free' ? 'Actif' : 'Inactif'}</strong></div>
+                  <div><span>Renouvellement</span><strong>Manuel</strong></div>
                 </div>
 
                 <h3 className="adm-section-title">Historique d’abonnement</h3>
@@ -383,6 +384,7 @@ function UserDrawer({
 
             {tab === 'moderation' && (
               <div className="adm-tab-panel">
+                {can('users.moderate') && (<>
                 <div className="adm-action-block">
                   <h3>Vérification du profil</h3>
                   <p>Le badge rassure les membres et améliore la visibilité dans la découverte.</p>
@@ -441,7 +443,9 @@ function UserDrawer({
                     </button>
                   )}
                 </div>
+                </>)}
 
+                {can('users.plan') && (
                 <div className="adm-action-block">
                   <h3>Offre d’abonnement</h3>
                   <div className="adm-inline-fields">
@@ -463,6 +467,7 @@ function UserDrawer({
                     </button>
                   </div>
                 </div>
+                )}
 
                 <h3 className="adm-section-title">Signalements reçus</h3>
                 {detail.reports.length === 0 ? (
@@ -483,6 +488,7 @@ function UserDrawer({
                   </ul>
                 )}
 
+                {can('users.delete') && (
                 <div className="adm-danger-zone">
                   <h3>Supprimer définitivement</h3>
                   <p>Le compte, son profil et ses données financières seront effacés. Cette action est irréversible.</p>
@@ -506,6 +512,7 @@ function UserDrawer({
                     </button>
                   )}
                 </div>
+                )}
               </div>
             )}
           </div>

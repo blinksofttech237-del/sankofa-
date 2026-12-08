@@ -938,6 +938,36 @@ button:disabled {
   vertical-align: -2px;
 }
 
+.kyc-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 8px 3px 6px;
+  border-radius: 999px;
+  background: #e4edfd;
+  color: #1a4fba;
+  font-size: 0.68rem;
+  font-weight: 800;
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+  vertical-align: -2px;
+}
+
+.kyc-badge-compact {
+  padding: 2px 6px 2px 4px;
+  font-size: 0.6rem;
+  gap: 3px;
+}
+
+.side-user-info .kyc-badge,
+.user-dropdown-head .kyc-badge {
+  margin-left: 4px;
+  color: #1a4fba;
+  background: #e4edfd;
+  font-size: 0.58rem;
+  vertical-align: 0;
+}
+
 .plan-badge {
   display: inline-flex;
   align-items: center;
@@ -4687,6 +4717,10 @@ button:disabled {
   color: var(--forest);
 }
 
+.detail-verified.detail-kyc {
+  color: #1a4fba;
+}
+
 .detail-location {
   display: inline-flex;
   align-items: center;
@@ -7608,13 +7642,46 @@ button:disabled {
   }
 }
 
-@media (max-width: 460px) {
+@media (max-width: 620px) {
+  .ph-inner {
+    gap: 12px;
+  }
+
+  .ph-actions {
+    gap: 10px;
+  }
+
   .ph-login {
+    font-size: 0.8rem;
+    white-space: nowrap;
+  }
+
+  .ph-actions .btn-sm {
+    padding: 0.45rem 0.7rem;
+    font-size: 0.75rem;
+    white-space: nowrap;
+  }
+}
+
+@media (max-width: 460px) {
+  .logo-tag {
     display: none;
   }
 
-  .logo-tag {
-    display: none;
+  .logo-mark {
+    width: 34px;
+    height: 34px;
+    border-radius: 11px;
+  }
+
+  .logo-mark svg {
+    width: 23px;
+    height: 23px;
+  }
+
+  .logo-name {
+    font-size: 0.92rem;
+    letter-spacing: 0.14em;
   }
 
   .hero-visual {
@@ -7671,6 +7738,30 @@ button:disabled {
 
   .footer-social {
     display: none;
+  }
+}
+
+@media (max-width: 360px) {
+  .ph-inner {
+    gap: 10px;
+  }
+
+  .ph-actions {
+    gap: 8px;
+  }
+
+  .logo-name {
+    font-size: 0.84rem;
+    letter-spacing: 0.08em;
+  }
+
+  .ph-login {
+    font-size: 0.75rem;
+  }
+
+  .ph-actions .btn-sm {
+    padding: 0.4rem 0.6rem;
+    font-size: 0.72rem;
   }
 }
 
@@ -8700,3 +8791,295 @@ button:disabled {
   }
 }
 
+
+/* ---------------------------------------------------------
+   Paiement Mobile Money (SebPay)
+   --------------------------------------------------------- */
+
+.plan-price .plan-local-price {
+  color: #8a6516;
+  font-weight: 700;
+}
+
+.field-input select {
+  padding-left: 2.3rem;
+}
+
+.pricing-alert {
+  margin-bottom: 18px;
+  padding: 12px 16px;
+  border: 1px solid rgba(201, 150, 47, 0.35);
+  border-radius: 12px;
+  background: var(--gold-soft);
+  color: #6d4e0d;
+  font-size: 0.8rem;
+  line-height: 1.5;
+}
+
+.status-pending {
+  display: inline-flex;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--gold-soft);
+  color: #6d4e0d;
+  font-size: 0.66rem;
+  font-weight: 800;
+}
+
+.status-failed {
+  display: inline-flex;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(188, 82, 54, 0.12);
+  color: var(--clay);
+  font-size: 0.66rem;
+  font-weight: 800;
+}
+
+.subscription-renew-note {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--ink-muted);
+  font-size: 0.7rem;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.payment-return {
+  padding: 64px 0 80px;
+}
+
+.payment-return-card {
+  max-width: 620px;
+  margin: 0 auto;
+  padding: 40px 36px 32px;
+  text-align: center;
+  background: var(--paper);
+  border: 1px solid var(--line);
+  border-radius: 22px;
+  box-shadow: 0 24px 60px -40px rgba(37, 28, 20, 0.45);
+}
+
+.payment-return-icon {
+  display: grid;
+  place-items: center;
+  width: 64px;
+  height: 64px;
+  margin: 18px auto 20px;
+  border-radius: 50%;
+  background: var(--cream);
+  color: var(--ink-muted);
+}
+
+.payment-return-approved .payment-return-icon {
+  background: var(--forest-soft);
+  color: var(--forest);
+}
+
+.payment-return-pending .payment-return-icon,
+.payment-return-checking .payment-return-icon {
+  background: var(--gold-soft);
+  color: #8a6516;
+}
+
+.payment-return-rejected .payment-return-icon,
+.payment-return-expired .payment-return-icon,
+.payment-return-error .payment-return-icon {
+  background: rgba(188, 82, 54, 0.12);
+  color: var(--clay);
+}
+
+.payment-return-card h1 {
+  margin-bottom: 10px;
+  font-size: clamp(1.7rem, 3.4vw, 2.3rem);
+}
+
+.payment-return-card > p {
+  max-width: 46ch;
+  margin: 0 auto;
+  color: var(--ink-soft);
+  font-size: 0.9rem;
+  line-height: 1.6;
+}
+
+.payment-return-plan {
+  margin-top: 14px !important;
+  color: var(--ink) !important;
+  font-weight: 600;
+}
+
+.payment-return-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 10px;
+  margin-top: 26px;
+}
+
+.payment-return-help {
+  margin-top: 24px !important;
+  color: var(--ink-muted) !important;
+  font-size: 0.7rem !important;
+}
+
+.payment-spin {
+  animation: payment-spin 1s linear infinite;
+}
+
+@keyframes payment-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@media (max-width: 640px) {
+  .payment-return {
+    padding: 36px 0 56px;
+  }
+
+  .payment-return-card {
+    padding: 30px 20px 24px;
+  }
+
+  .payment-return-actions .btn {
+    flex: 1;
+    justify-content: center;
+  }
+
+  .subscription-renew-note {
+    white-space: normal;
+  }
+}
+
+/* =========================================================
+   Accessibilité & robustesse (audit UX / sécurité)
+   ========================================================= */
+
+/* Lien d'évitement : invisible jusqu'au focus clavier. */
+.skip-link {
+  position: fixed;
+  top: 12px;
+  left: 12px;
+  z-index: 1000;
+  padding: 10px 16px;
+  border-radius: 999px;
+  background: var(--ink);
+  color: var(--white);
+  font-weight: 700;
+  text-decoration: none;
+  transform: translateY(-160%);
+  transition: transform 0.18s ease;
+}
+.skip-link:focus,
+.skip-link:focus-visible {
+  transform: translateY(0);
+  outline: 3px solid var(--gold);
+  outline-offset: 2px;
+}
+
+main[tabindex='-1']:focus {
+  outline: none;
+}
+
+.public-main {
+  display: contents;
+}
+
+/* Focus clavier toujours visible, y compris sur les éléments stylés. */
+a:focus-visible,
+button:focus-visible,
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible,
+[role='button']:focus-visible,
+[tabindex]:not([tabindex='-1']):focus-visible {
+  outline: 3px solid var(--clay);
+  outline-offset: 2px;
+}
+
+/* Bandeau hors ligne */
+.offline-banner {
+  position: fixed;
+  left: 50%;
+  bottom: 88px;
+  z-index: 900;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  max-width: calc(100vw - 32px);
+  padding: 10px 16px;
+  border-radius: 999px;
+  background: var(--ink);
+  color: var(--white);
+  font-size: 0.86rem;
+  font-weight: 600;
+  box-shadow: var(--shadow-md);
+  transform: translateX(-50%);
+}
+@media (min-width: 1024px) {
+  .offline-banner {
+    bottom: 24px;
+  }
+}
+
+/* Jauge de robustesse du mot de passe */
+.pw-hint {
+  margin: 6px 0 0;
+  color: var(--ink-muted);
+  font-size: 0.8rem;
+}
+.pw-strength {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 8px;
+}
+.pw-bars {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 4px;
+  width: 120px;
+  flex: none;
+}
+.pw-bars span {
+  height: 5px;
+  border-radius: 999px;
+  background: var(--line);
+  transition: background 0.2s ease;
+}
+.pw-score-1 span.on { background: var(--danger); }
+.pw-score-2 span.on { background: var(--gold); }
+.pw-score-3 span.on,
+.pw-score-4 span.on { background: var(--forest); }
+.pw-label {
+  font-size: 0.8rem;
+  font-weight: 600;
+  color: var(--ink-muted);
+}
+.pw-label.pw-score-1 { color: var(--danger); }
+.pw-label.pw-score-2 { color: var(--gold-deep); }
+.pw-label.pw-score-3,
+.pw-label.pw-score-4 { color: var(--forest); }
+
+/* Messagerie : zone de saisie extensible et compteur d'alerte */
+.composer textarea {
+  resize: none;
+  max-height: 160px;
+  overflow-y: auto;
+}
+.composer-count-warn {
+  color: var(--danger);
+  font-weight: 600;
+}
+
+/* Cibles tactiles confortables (WCAG 2.5.5) */
+@media (pointer: coarse) {
+  .icon-btn,
+  .composer-send,
+  .field-eye,
+  .mobile-nav-link {
+    min-width: 44px;
+    min-height: 44px;
+  }
+}

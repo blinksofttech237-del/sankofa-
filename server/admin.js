@@ -1,8 +1,10 @@
 import express from 'express';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { KYC_DIR, KYC_DOC_TYPES, ageFromBirthdate, db, getProfileRow, getUserById, mapProfile } from './db.js';
 import { createAdminToken, hashPassword, verifyAdminToken, verifyPassword } from './auth.js';
+import { hit, isLimited, passwordProblem, resetLimit, safeInternalLink } from './security.js';
 
 const router = express.Router();
 
@@ -14,7 +16,46 @@ const KYC_STATUSES = ['pending', 'approved', 'rejected'];
 const KYC_DOC_LABELS = { cni: 'Carte nationale d’identité', passport: 'Passeport', license: 'Permis de conduire' };
 const AUDIENCES = ['all', 'active', 'free', 'gold', 'platinum', 'verified', 'suspended'];
 const DEFAULT_ADMIN_EMAIL = (process.env.ADMIN_EMAIL || 'admin@sankofa.app').toLowerCase();
-const DEFAULT_ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || 'AdminSankofa2026!';
+const IS_PROD = process.env.NODE_ENV === 'production' || !!process.env.VERCEL;
+// En production, jamais de mot de passe administrateur connu publiquement.
+const DEFAULT_ADMIN_PASSWORD = process.env.ADMIN_PASSWORD
+  || (IS_PROD ? `${crypto.randomBytes(12).toString('base64url')}9a` : 'AdminSankofa2026!');
+
+// Matrice des droits : chaque rôle ne voit et ne fait que ce que sa mission exige.
+//  - superadmin : tout, dont finances, diffusion, suppression et équipe ;
+//  - moderator  : sécurité de la communauté (membres, signalements, KYC, rencontres) ;
+//  - support    : consultation et suivi de l'organisation des rencontres.
+const PERMISSIONS = {
+  'dashboard.view': ['superadmin', 'moderator', 'support'],
+  'users.view': ['superadmin', 'moderator', 'support'],
+  'users.moderate': ['superadmin', 'moderator'],
+  'users.plan': ['superadmin'],
+  'users.delete': ['superadmin'],
+  'reports.view': ['superadmin', 'moderator', 'support'],
+  'reports.resolve': ['superadmin', 'moderator'],
+  'kyc.review': ['superadmin', 'moderator'],
+  'meets.view': ['superadmin', 'moderator', 'support'],
+  'meets.update': ['superadmin', 'moderator', 'support'],
+  'meets.draw': ['superadmin'],
+  'billing.view': ['superadmin', 'support'],
+  'broadcast.send': ['superadmin'],
+  'audit.view': ['superadmin', 'moderator'],
+};
+
+export function permissionsFor(role) {
+  return Object.entries(PERMISSIONS)
+    .filter(([, roles]) => roles.includes(role))
+    .map(([key]) => key);
+}
+
+function can(permission) {
+  return (req, res, next) => {
+    if (!PERMISSIONS[permission]?.includes(req.admin?.role)) {
+      return res.status(403).json({ error: 'Votre rôle ne permet pas cette action.', code: 'FORBIDDEN' });
+    }
+    next();
+  };
+}
 
 const isoNow = () => new Date().toISOString();
 const clean = (value, max = 500) => (typeof value === 'string' ? value.trim().slice(0, max) : '');
@@ -38,7 +79,20 @@ function publicAdmin(row) {
     active: !!row.active,
     createdAt: row.created_at,
     lastLogin: row.last_login,
+    permissions: permissionsFor(row.role),
   };
+}
+
+function removeKycFilesFor(row) {
+  if (!row) return;
+  for (const key of ['front_file', 'back_file', 'selfie_file']) {
+    if (!row[key]) continue;
+    try {
+      fs.unlinkSync(path.join(KYC_DIR, path.basename(row[key])));
+    } catch {
+      // déjà supprimé
+    }
+  }
 }
 
 function getAdminById(id) {
@@ -64,6 +118,9 @@ export async function ensureDefaultAdmin() {
     .prepare('INSERT INTO admins (email, password_hash, name, role, active, created_at) VALUES (?, ?, ?, ?, 1, ?)')
     .run(DEFAULT_ADMIN_EMAIL, hashPassword(DEFAULT_ADMIN_PASSWORD), 'Administrateur Sankofa', 'superadmin', isoNow());
   console.log(`[admin] compte administrateur créé : ${DEFAULT_ADMIN_EMAIL}`);
+  if (IS_PROD && !process.env.ADMIN_PASSWORD) {
+    console.log(`[admin] mot de passe initial généré (à changer immédiatement) : ${DEFAULT_ADMIN_PASSWORD}`);
+  }
 }
 
 async function adminRequired(req, res, next) {
@@ -75,6 +132,9 @@ async function adminRequired(req, res, next) {
     const admin = await getAdminById(data.aid);
     if (!admin || !admin.active) {
       return res.status(401).json({ error: 'Compte administrateur invalide ou désactivé.' });
+    }
+    if ((Number(data.sv) || 0) !== (Number(admin.session_version) || 0)) {
+      return res.status(401).json({ error: 'Session administrateur expirée. Reconnectez-vous.', code: 'SESSION_REVOKED' });
     }
     req.admin = admin;
     req.adminId = admin.id;
@@ -148,38 +208,28 @@ function mapMeetRow(row) {
   };
 }
 
-const loginAttempts = new Map();
-
-function tooManyAttempts(ip) {
-  const now = Date.now();
-  const record = loginAttempts.get(ip);
-  if (!record || record.reset < now) return false;
-  return record.count >= 8;
-}
-
-function recordFailure(ip) {
-  const now = Date.now();
-  const record = loginAttempts.get(ip);
-  if (!record || record.reset < now) {
-    loginAttempts.set(ip, { count: 1, reset: now + 10 * 60 * 1000 });
-  } else {
-    record.count += 1;
-  }
-}
+const ADMIN_LOGIN_WINDOW = 15 * 60 * 1000;
 
 router.post('/auth/login', ah(async (req, res) => {
-  const ip = req.ip || 'unknown';
-  if (tooManyAttempts(ip)) {
-    return res.status(429).json({ error: 'Trop de tentatives. Réessayez dans quelques minutes.' });
-  }
   const email = clean(req.body?.email, 160).toLowerCase();
+  const ipKey = `admin-login:ip:${req.ip || 'unknown'}`;
+  const accountKey = `admin-login:acct:${email}`;
+  if (isLimited(ipKey, 8) || isLimited(accountKey, 5)) {
+    res.setHeader('Retry-After', '900');
+    return res.status(429).json({ error: 'Trop de tentatives. Réessayez dans 15 minutes.' });
+  }
   const password = typeof req.body?.password === 'string' ? req.body.password : '';
   const admin = email ? await getAdminByEmail(email) : null;
-  if (!admin || !admin.active || !verifyPassword(password, admin.password_hash)) {
-    recordFailure(ip);
+  // verifyPassword est toujours appelé : temps de réponse identique, compte existant ou non.
+  const valid = verifyPassword(password, admin?.password_hash);
+  if (!admin || !admin.active || !valid) {
+    hit(ipKey, 8, ADMIN_LOGIN_WINDOW);
+    hit(accountKey, 5, ADMIN_LOGIN_WINDOW);
+    if (admin) await logAudit(admin.id, 'admin.login_failed', 'admin', admin.id, `Échec de connexion depuis ${req.ip || 'IP inconnue'}`);
     return res.status(401).json({ error: 'Identifiants administrateur invalides.' });
   }
-  loginAttempts.delete(ip);
+  resetLimit(ipKey);
+  resetLimit(accountKey);
   await db.prepare('UPDATE admins SET last_login = ? WHERE id = ?').run(isoNow(), admin.id);
   await logAudit(admin.id, 'admin.login', 'admin', admin.id, 'Connexion au back-office');
   res.json({ token: createAdminToken(admin), admin: publicAdmin(admin) });
@@ -191,7 +241,30 @@ router.get('/auth/me', (req, res) => {
   res.json({ admin: publicAdmin(req.admin) });
 });
 
-router.get('/dashboard', ah(async (req, res) => {
+// Déconnexion serveur : le jeton courant (et tous ceux de cet admin) sont révoqués.
+router.post('/auth/logout', ah(async (req, res) => {
+  await db.prepare('UPDATE admins SET session_version = session_version + 1 WHERE id = ?').run(req.adminId);
+  await logAudit(req.adminId, 'admin.logout', 'admin', req.adminId, 'Déconnexion du back-office');
+  res.json({ ok: true });
+}));
+
+// Changement de son propre mot de passe (tous rôles).
+router.put('/auth/password', ah(async (req, res) => {
+  const current = typeof req.body?.currentPassword === 'string' ? req.body.currentPassword : '';
+  const next = typeof req.body?.newPassword === 'string' ? req.body.newPassword : '';
+  if (!verifyPassword(current, req.admin.password_hash)) {
+    return res.status(400).json({ error: 'Mot de passe actuel incorrect.' });
+  }
+  const weak = passwordProblem(next, { min: 12, email: req.admin.email });
+  if (weak) return res.status(400).json({ error: weak });
+  const updated = await db
+    .prepare('UPDATE admins SET password_hash = ?, session_version = session_version + 1 WHERE id = ? RETURNING *')
+    .get(hashPassword(next), req.adminId);
+  await logAudit(req.adminId, 'admin.password', 'admin', req.adminId, 'Mot de passe modifié');
+  res.json({ ok: true, token: createAdminToken(updated), admin: publicAdmin(updated) });
+}));
+
+router.get('/dashboard', can('dashboard.view'), ah(async (req, res) => {
   const [stats, plans, countries, recentReports, recentMeets, recentAudit, userSeries, messageSeries] = await Promise.all([
     db.prepare(
       `SELECT
@@ -305,7 +378,7 @@ router.get('/dashboard', ah(async (req, res) => {
   });
 }));
 
-router.get('/users', ah(async (req, res) => {
+router.get('/users', can('users.view'), ah(async (req, res) => {
   const { page, limit, offset } = pageParams(req);
   const q = clean(req.query.q, 80);
   const plan = PLAN_IDS.includes(req.query.plan) ? req.query.plan : '';
@@ -368,7 +441,7 @@ router.get('/users', ah(async (req, res) => {
   });
 }));
 
-router.get('/users/:id', ah(async (req, res) => {
+router.get('/users/:id', can('users.view'), ah(async (req, res) => {
   const id = Number(req.params.id);
   const user = await getUserById(id);
   if (!user) return res.status(404).json({ error: 'Membre introuvable.' });
@@ -478,11 +551,15 @@ router.get('/users/:id', ah(async (req, res) => {
   });
 }));
 
-router.post('/users/:id/verify', ah(async (req, res) => {
+router.post('/users/:id/verify', can('users.moderate'), ah(async (req, res) => {
   const id = Number(req.params.id);
   if (!(await getUserById(id))) return res.status(404).json({ error: 'Membre introuvable.' });
   const verified = req.body?.verified === true || req.body?.verified === 1;
-  await db.prepare('UPDATE profiles SET verified = ?, updated_at = ? WHERE user_id = ?').run(verified ? 1 : 0, isoNow(), id);
+  if (verified) {
+    await db.prepare('UPDATE profiles SET verified = 1, updated_at = ? WHERE user_id = ?').run(isoNow(), id);
+  } else {
+    await db.prepare('UPDATE profiles SET verified = 0, kyc_verified = 0, updated_at = ? WHERE user_id = ?').run(isoNow(), id);
+  }
   await logAudit(req.adminId, verified ? 'user.verify' : 'user.unverify', 'user', id, verified ? 'Profil vérifié' : 'Vérification retirée');
   await notification(
     id,
@@ -496,12 +573,16 @@ router.post('/users/:id/verify', ah(async (req, res) => {
   res.json({ ok: true, verified });
 }));
 
-router.post('/users/:id/suspend', ah(async (req, res) => {
+router.post('/users/:id/suspend', can('users.moderate'), ah(async (req, res) => {
   const id = Number(req.params.id);
   const user = await getUserById(id);
   if (!user) return res.status(404).json({ error: 'Membre introuvable.' });
   const reason = clean(req.body?.reason, 500) || 'Non conforme aux règles de la communauté.';
-  await db.prepare('UPDATE users SET suspended_at = ?, suspended_reason = ? WHERE id = ?').run(isoNow(), reason, id);
+  // La suspension révoque aussi toutes les sessions ouvertes du membre.
+  await db
+    .prepare('UPDATE users SET suspended_at = ?, suspended_reason = ?, session_version = session_version + 1 WHERE id = ?')
+    .run(isoNow(), reason, id);
+  await db.prepare('UPDATE profiles SET online = 0 WHERE user_id = ?').run(id);
   await logAudit(req.adminId, 'user.suspend', 'user', id, reason);
   await notification(
     id,
@@ -513,7 +594,7 @@ router.post('/users/:id/suspend', ah(async (req, res) => {
   res.json({ ok: true });
 }));
 
-router.post('/users/:id/restore', ah(async (req, res) => {
+router.post('/users/:id/restore', can('users.moderate'), ah(async (req, res) => {
   const id = Number(req.params.id);
   if (!(await getUserById(id))) return res.status(404).json({ error: 'Membre introuvable.' });
   await db.prepare('UPDATE users SET suspended_at = NULL, suspended_reason = ? WHERE id = ?').run('', id);
@@ -528,7 +609,7 @@ router.post('/users/:id/restore', ah(async (req, res) => {
   res.json({ ok: true });
 }));
 
-router.post('/users/:id/plan', ah(async (req, res) => {
+router.post('/users/:id/plan', can('users.plan'), ah(async (req, res) => {
   const id = Number(req.params.id);
   const user = await getUserById(id);
   if (!user) return res.status(404).json({ error: 'Membre introuvable.' });
@@ -538,15 +619,18 @@ router.post('/users/:id/plan', ah(async (req, res) => {
   let expires = null;
   if (plan !== 'free') {
     months = Number(req.body?.months);
-    if (![1, 3, 12].includes(months)) return res.status(400).json({ error: 'Durée invalide.' });
+    if (![1, 3, 6, 12].includes(months)) return res.status(400).json({ error: 'Durée invalide.' });
     const base = user.plan_expires && new Date(user.plan_expires).getTime() > Date.now() ? new Date(user.plan_expires) : new Date();
     expires = new Date(base);
     expires.setMonth(expires.getMonth() + months);
     expires = expires.toISOString();
   }
   await db
-    .prepare('UPDATE users SET plan = ?, plan_months = ?, plan_expires = ?, auto_renew = ? WHERE id = ?')
-    .run(plan, months, expires, plan === 'free' ? 0 : 1, id);
+    .prepare(
+      `UPDATE users SET plan = ?, plan_months = ?, plan_expires = ?, auto_renew = 0 WHERE id = ?`,
+    )
+    .run(plan, months, expires, id);
+  if (plan !== 'platinum') await db.prepare('UPDATE users SET incognito = 0 WHERE id = ?').run(id);
   await logAudit(req.adminId, 'user.plan', 'user', id, `Formule ${plan}${months ? ` (${months} mois)` : ''}`);
   await notification(
     id,
@@ -560,16 +644,18 @@ router.post('/users/:id/plan', ah(async (req, res) => {
   res.json({ ok: true, plan, planExpires: expires });
 }));
 
-router.delete('/users/:id', ah(async (req, res) => {
+router.delete('/users/:id', can('users.delete'), ah(async (req, res) => {
   const id = Number(req.params.id);
   const user = await getUserById(id);
   if (!user) return res.status(404).json({ error: 'Membre introuvable.' });
+  const kyc = await db.prepare('SELECT * FROM kyc_submissions WHERE user_id = ?').get(id);
   await db.prepare('DELETE FROM users WHERE id = ?').run(id);
+  removeKycFilesFor(kyc);
   await logAudit(req.adminId, 'user.delete', 'user', id, `Compte ${user.email} supprimé`);
   res.json({ ok: true });
 }));
 
-router.get('/reports', ah(async (req, res) => {
+router.get('/reports', can('reports.view'), ah(async (req, res) => {
   const { page, limit, offset } = pageParams(req);
   const status = REPORT_STATUSES.includes(req.query.status) ? req.query.status : '';
   const clause = status ? 'WHERE r.status = ?' : '';
@@ -606,7 +692,7 @@ router.get('/reports', ah(async (req, res) => {
   });
 }));
 
-router.post('/reports/:id/resolve', ah(async (req, res) => {
+router.post('/reports/:id/resolve', can('reports.resolve'), ah(async (req, res) => {
   const id = Number(req.params.id);
   const report = await db.prepare('SELECT * FROM reports WHERE id = ?').get(id);
   if (!report) return res.status(404).json({ error: 'Signalement introuvable.' });
@@ -628,7 +714,7 @@ router.post('/reports/:id/resolve', ah(async (req, res) => {
   res.json({ ok: true, status });
 }));
 
-router.get('/meets', ah(async (req, res) => {
+router.get('/meets', can('meets.view'), ah(async (req, res) => {
   const { page, limit, offset } = pageParams(req);
   const status = MEET_ADMIN_STATUSES.includes(req.query.status) ? req.query.status : '';
   const clause = status ? 'WHERE m.admin_status = ?' : '';
@@ -657,7 +743,7 @@ router.get('/meets', ah(async (req, res) => {
   });
 }));
 
-router.post('/meets/draw', ah(async (req, res) => {
+router.post('/meets/draw', can('meets.draw'), ah(async (req, res) => {
   const count = Math.min(5, Math.max(1, Number(req.body?.count) || 3));
   const candidates = await db
     .prepare(
@@ -696,7 +782,7 @@ router.post('/meets/draw', ah(async (req, res) => {
   res.json({ ok: true, selected, remaining: Number(remainingRow.n) });
 }));
 
-router.get('/meets/:id', ah(async (req, res) => {
+router.get('/meets/:id', can('meets.view'), ah(async (req, res) => {
   const id = Number(req.params.id);
   const row = await db
     .prepare(
@@ -711,7 +797,7 @@ router.get('/meets/:id', ah(async (req, res) => {
   res.json({ meet: mapMeetRow(row) });
 }));
 
-router.patch('/meets/:id', ah(async (req, res) => {
+router.patch('/meets/:id', can('meets.update'), ah(async (req, res) => {
   const id = Number(req.params.id);
   const meet = await db.prepare('SELECT * FROM meets WHERE id = ?').get(id);
   if (!meet) return res.status(404).json({ error: 'Rencontre introuvable.' });
@@ -741,7 +827,7 @@ router.patch('/meets/:id', ah(async (req, res) => {
   res.json({ ok: true, adminStatus, adminNote: note });
 }));
 
-router.get('/subscriptions', ah(async (req, res) => {
+router.get('/subscriptions', can('billing.view'), ah(async (req, res) => {
   const { page, limit, offset } = pageParams(req, 25);
   const totalRow = await db.prepare('SELECT COUNT(*) AS n FROM billing').get();
   const rows = await db
@@ -757,7 +843,8 @@ router.get('/subscriptions', ah(async (req, res) => {
         (SELECT COALESCE(SUM(amount), 0) FROM billing WHERE status = 'paid') AS revenue,
         (SELECT COUNT(*) FROM billing WHERE status = 'paid') AS payments,
         (SELECT COUNT(*) FROM users WHERE plan != 'free' AND suspended_at IS NULL) AS premium,
-        (SELECT COUNT(*) FROM users WHERE plan != 'free' AND auto_renew = 1) AS auto_renew`,
+        (SELECT COUNT(*) FROM billing WHERE provider = 'sebpay' AND status = 'paid') AS sebpay_payments,
+        (SELECT COUNT(*) FROM sebpay_checkouts WHERE status = 'pending' AND created_at::timestamptz > NOW() - INTERVAL '30 minutes') AS pending_checkouts`,
     )
     .get();
   const byPlan = await db
@@ -775,32 +862,37 @@ router.get('/subscriptions', ah(async (req, res) => {
       amount: Number(b.amount),
       currency: b.currency,
       status: b.status,
+      provider: b.provider || '',
+      reference: b.reference || '',
+      providerAmount: b.provider_amount ?? null,
+      providerCurrency: b.provider_currency || null,
       createdAt: b.created_at,
     })),
     stats: {
       revenue: Number(stats.revenue),
       payments: Number(stats.payments),
       premium: Number(stats.premium),
-      autoRenew: Number(stats.auto_renew),
+      autoRenew: 0,
+      sebpayPayments: Number(stats.sebpay_payments),
+      pendingCheckouts: Number(stats.pending_checkouts),
       byPlan: byPlan.map((p) => ({ plan: p.plan, count: Number(p.n), revenue: Number(p.revenue) })),
     },
     pagination: pagination(page, limit, Number(totalRow.n)),
   });
 }));
 
-router.get('/broadcast/audience', ah(async (req, res) => {
+router.get('/broadcast/audience', can('broadcast.send'), ah(async (req, res) => {
   const audience = AUDIENCES.includes(req.query.audience) ? req.query.audience : 'active';
   const { sql, params } = audienceWhere(audience);
   const row = await db.prepare(`SELECT COUNT(*) AS n FROM users u ${sql}`).get(...params);
   res.json({ audience, recipients: Number(row.n) });
 }));
 
-router.post('/broadcast', ah(async (req, res) => {
+router.post('/broadcast', can('broadcast.send'), ah(async (req, res) => {
   const title = clean(req.body?.title, 140);
   const body = clean(req.body?.body, 1000);
   const audience = AUDIENCES.includes(req.body?.audience) ? req.body.audience : 'active';
-  let link = clean(req.body?.link, 200) || '/';
-  if (!link.startsWith('/')) link = '/';
+  const link = safeInternalLink(clean(req.body?.link, 200) || '/');
   if (!title || !body) return res.status(400).json({ error: 'Titre et message requis.' });
   const { sql, params } = audienceWhere(audience);
   const result = await db
@@ -813,7 +905,7 @@ router.post('/broadcast', ah(async (req, res) => {
   res.json({ ok: true, recipients: result.changes, audience });
 }));
 
-router.get('/audit', ah(async (req, res) => {
+router.get('/audit', can('audit.view'), ah(async (req, res) => {
   const { page, limit, offset } = pageParams(req, 30);
   const q = clean(req.query.q, 80);
   const where = [];
@@ -858,12 +950,11 @@ router.post('/admins', superadminOnly, ah(async (req, res) => {
   const email = clean(req.body?.email, 160).toLowerCase();
   const name = clean(req.body?.name, 80);
   const password = typeof req.body?.password === 'string' ? req.body.password : '';
-  const role = ADMIN_ROLES.includes(req.body?.role) ? req.body.role : 'admin';
+  const role = ADMIN_ROLES.includes(req.body?.role) ? req.body.role : 'support';
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email)) return res.status(400).json({ error: 'Adresse e-mail invalide.' });
   if (!name) return res.status(400).json({ error: 'Nom requis.' });
-  if (password.length < 8 || password.length > 72) {
-    return res.status(400).json({ error: 'Le mot de passe doit contenir entre 8 et 72 caractères.' });
-  }
+  const weak = passwordProblem(password, { min: 12, email });
+  if (weak) return res.status(400).json({ error: weak });
   try {
     const result = await db
       .prepare('INSERT INTO admins (email, password_hash, name, role, active, created_at) VALUES (?, ?, ?, ?, 1, ?) RETURNING id')
@@ -883,19 +974,30 @@ router.patch('/admins/:id', superadminOnly, ah(async (req, res) => {
   if (!admin) return res.status(404).json({ error: 'Administrateur introuvable.' });
   const updates = [];
   const params = [];
+  let revoke = false;
   if (typeof req.body?.active === 'boolean') {
     if (id === req.adminId && !req.body.active) {
       return res.status(400).json({ error: 'Vous ne pouvez pas désactiver votre propre compte.' });
     }
     updates.push('active = ?');
     params.push(req.body.active ? 1 : 0);
+    if (!req.body.active) revoke = true;
   }
   if (ADMIN_ROLES.includes(req.body?.role)) {
     if (id === req.adminId && req.body.role !== 'superadmin') {
       return res.status(400).json({ error: 'Vous ne pouvez pas retirer votre propre rôle super administrateur.' });
     }
+    if (admin.role === 'superadmin' && req.body.role !== 'superadmin') {
+      const others = await db
+        .prepare("SELECT COUNT(*) AS n FROM admins WHERE role = 'superadmin' AND active = 1 AND id != ?")
+        .get(id);
+      if (Number(others.n) === 0) {
+        return res.status(400).json({ error: 'Il doit rester au moins un super administrateur actif.' });
+      }
+    }
     updates.push('role = ?');
     params.push(req.body.role);
+    if (req.body.role !== admin.role) revoke = true;
   }
   if (typeof req.body?.name === 'string') {
     const name = clean(req.body.name, 80);
@@ -904,16 +1006,24 @@ router.patch('/admins/:id', superadminOnly, ah(async (req, res) => {
     params.push(name);
   }
   if (typeof req.body?.password === 'string' && req.body.password) {
-    if (req.body.password.length < 8 || req.body.password.length > 72) {
-      return res.status(400).json({ error: 'Le mot de passe doit contenir entre 8 et 72 caractères.' });
-    }
+    const weak = passwordProblem(req.body.password, { min: 12, email: admin.email });
+    if (weak) return res.status(400).json({ error: weak });
     updates.push('password_hash = ?');
     params.push(hashPassword(req.body.password));
+    revoke = true;
   }
   if (!updates.length) return res.status(400).json({ error: 'Aucune modification.' });
+  // Désactivation, changement de rôle ou de mot de passe : sessions existantes révoquées.
+  if (revoke && id !== req.adminId) updates.push('session_version = session_version + 1');
   params.push(id);
   await db.prepare(`UPDATE admins SET ${updates.join(', ')} WHERE id = ?`).run(...params);
-  await logAudit(req.adminId, 'admin.update', 'admin', id, updates.join(', '));
+  await logAudit(
+    req.adminId,
+    'admin.update',
+    'admin',
+    id,
+    updates.map((u) => u.split(' = ')[0]).filter((c) => c !== 'session_version').join(', '),
+  );
   const updated = await getAdminById(id);
   res.json({ ok: true, admin: publicAdmin(updated) });
 }));
@@ -925,7 +1035,7 @@ function maskDocNumber(value) {
   return `${v.slice(0, 2)}${'•'.repeat(Math.max(3, v.length - 4))}${v.slice(-2)}`;
 }
 
-const KYC_SELECT = `SELECT k.*, p.first_name, p.avatar, p.country, p.city, p.birthdate, p.verified,
+const KYC_SELECT = `SELECT k.*, p.first_name, p.avatar, p.country, p.city, p.birthdate, p.verified, p.kyc_verified,
                            u.email, u.plan, ad.name AS reviewer_name
                     FROM kyc_submissions k
                     JOIN profiles p ON p.user_id = k.user_id
@@ -945,6 +1055,7 @@ function kycAdminRow(row) {
       city: row.city,
       age: ageFromBirthdate(row.birthdate),
       verified: !!row.verified,
+      kycVerified: !!row.kyc_verified,
       plan: row.plan,
     },
     docType: row.doc_type,
@@ -960,7 +1071,7 @@ function kycAdminRow(row) {
   };
 }
 
-router.get('/kyc', ah(async (req, res) => {
+router.get('/kyc', can('kyc.review'), ah(async (req, res) => {
   const { page, limit, offset } = pageParams(req);
   const status = KYC_STATUSES.includes(req.query.status) ? req.query.status : '';
   const docType = KYC_DOC_TYPES.includes(req.query.docType) ? req.query.docType : '';
@@ -987,10 +1098,12 @@ router.get('/kyc', ah(async (req, res) => {
   });
 }));
 
-router.get('/kyc/:id', ah(async (req, res) => {
+router.get('/kyc/:id', can('kyc.review'), ah(async (req, res) => {
   const id = Number(req.params.id);
   const row = await db.prepare(`${KYC_SELECT} WHERE k.id = ?`).get(id);
   if (!row) return res.status(404).json({ error: 'Demande de vérification introuvable.' });
+  // Toute consultation d'une pièce d'identité est tracée.
+  await logAudit(req.adminId, 'kyc.view', 'kyc', id, `Consultation du dossier de ${row.first_name}`);
   const profile = mapProfile(await getProfileRow(row.user_id));
   const user = await getUserById(row.user_id);
   const base = `/api/admin/kyc/${id}/file`;
@@ -1021,7 +1134,7 @@ router.get('/kyc/:id', ah(async (req, res) => {
   });
 }));
 
-router.get('/kyc/:id/file/:kind', ah(async (req, res) => {
+router.get('/kyc/:id/file/:kind', can('kyc.review'), ah(async (req, res) => {
   const id = Number(req.params.id);
   const kind = req.params.kind;
   if (!['front', 'back', 'selfie'].includes(kind)) return res.status(400).json({ error: 'Document invalide.' });
@@ -1031,10 +1144,11 @@ router.get('/kyc/:id/file/:kind', ah(async (req, res) => {
   const filePath = path.join(KYC_DIR, path.basename(filename));
   if (!fs.existsSync(filePath)) return res.status(404).json({ error: 'Document introuvable.' });
   res.setHeader('Cache-Control', 'private, no-store');
+  res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
   res.sendFile(filePath);
 }));
 
-router.post('/kyc/:id/approve', ah(async (req, res) => {
+router.post('/kyc/:id/approve', can('kyc.review'), ah(async (req, res) => {
   const id = Number(req.params.id);
   const row = await db.prepare('SELECT * FROM kyc_submissions WHERE id = ?').get(id);
   if (!row) return res.status(404).json({ error: 'Demande de vérification introuvable.' });
@@ -1042,7 +1156,7 @@ router.post('/kyc/:id/approve', ah(async (req, res) => {
   await db
     .prepare("UPDATE kyc_submissions SET status = 'approved', reject_reason = '', reviewed_by = ?, reviewed_at = ?, updated_at = ? WHERE id = ?")
     .run(req.adminId, now, now, id);
-  await db.prepare('UPDATE profiles SET verified = 1, updated_at = ? WHERE user_id = ?').run(now, row.user_id);
+  await db.prepare('UPDATE profiles SET verified = 1, kyc_verified = 1, updated_at = ? WHERE user_id = ?').run(now, row.user_id);
   await logAudit(req.adminId, 'kyc.approve', 'kyc', id, `${KYC_DOC_LABELS[row.doc_type] || row.doc_type} — ${row.full_name}`);
   await notification(
     row.user_id,
@@ -1054,7 +1168,7 @@ router.post('/kyc/:id/approve', ah(async (req, res) => {
   res.json({ ok: true, status: 'approved' });
 }));
 
-router.post('/kyc/:id/reject', ah(async (req, res) => {
+router.post('/kyc/:id/reject', can('kyc.review'), ah(async (req, res) => {
   const id = Number(req.params.id);
   const row = await db.prepare('SELECT * FROM kyc_submissions WHERE id = ?').get(id);
   if (!row) return res.status(404).json({ error: 'Demande de vérification introuvable.' });
@@ -1064,7 +1178,7 @@ router.post('/kyc/:id/reject', ah(async (req, res) => {
   await db
     .prepare("UPDATE kyc_submissions SET status = 'rejected', reject_reason = ?, reviewed_by = ?, reviewed_at = ?, updated_at = ? WHERE id = ?")
     .run(reason, req.adminId, now, now, id);
-  await db.prepare('UPDATE profiles SET verified = 0, updated_at = ? WHERE user_id = ?').run(now, row.user_id);
+  await db.prepare('UPDATE profiles SET verified = 0, kyc_verified = 0, updated_at = ? WHERE user_id = ?').run(now, row.user_id);
   await logAudit(req.adminId, 'kyc.reject', 'kyc', id, reason);
   await notification(
     row.user_id,

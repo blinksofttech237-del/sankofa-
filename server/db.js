@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import pg from 'pg';
@@ -17,10 +18,14 @@ try {
   // idem
 }
 
-export const DATA_DIR = path.join(ROOT_DIR, 'data');
-export const UPLOAD_DIR = path.resolve(__dirname, 'uploads');
+// Sur Vercel, seul /tmp est inscriptible ; les fichiers y restent éphémères
+// et propres à l'instance de fonction qui les a reçus.
+const RUNTIME_ROOT = process.env.VERCEL ? path.join(os.tmpdir(), 'sankofa') : null;
+
+export const DATA_DIR = RUNTIME_ROOT ? path.join(RUNTIME_ROOT, 'data') : path.join(ROOT_DIR, 'data');
+export const UPLOAD_DIR = RUNTIME_ROOT ? path.join(RUNTIME_ROOT, 'uploads') : path.resolve(__dirname, 'uploads');
 // Les pièces d'identité KYC sont sensibles : stockage hors du dossier /uploads servi publiquement.
-export const KYC_DIR = path.resolve(__dirname, 'kyc-files');
+export const KYC_DIR = RUNTIME_ROOT ? path.join(RUNTIME_ROOT, 'kyc-files') : path.resolve(__dirname, 'kyc-files');
 fs.mkdirSync(DATA_DIR, { recursive: true });
 fs.mkdirSync(UPLOAD_DIR, { recursive: true });
 fs.mkdirSync(KYC_DIR, { recursive: true });
@@ -164,7 +169,8 @@ export function getUserByEmail(email) {
 
 export function getProfileRow(userId) {
   return get(
-    `SELECT p.*, u.email, u.plan, u.plan_expires, u.auto_renew, u.incognito, u.notif_prefs, u.created_at AS user_created_at
+    `SELECT p.*, u.email, u.plan, u.plan_expires, u.auto_renew, u.incognito, u.notif_prefs, u.suspended_at,
+            u.created_at AS user_created_at
      FROM profiles p JOIN users u ON u.id = p.user_id WHERE p.user_id = ?`,
     userId,
   );
@@ -185,6 +191,17 @@ export function kycSummary(row) {
     rejectReason: row.reject_reason || '',
     submittedAt: row.created_at,
   };
+}
+
+const ONLINE_WINDOW_MS = 10 * 60 * 1000;
+
+// Un membre réel est « en ligne » s'il a été actif ces 10 dernières minutes.
+// Les profils de démonstration (@sankofa.demo) gardent leur statut figé.
+function isOnline(row) {
+  if (!row.online) return false;
+  if (typeof row.email === 'string' && row.email.endsWith('@sankofa.demo')) return true;
+  const last = row.last_active ? new Date(row.last_active).getTime() : 0;
+  return Number.isFinite(last) && Date.now() - last < ONLINE_WINDOW_MS;
 }
 
 export function mapProfile(row) {
@@ -214,13 +231,25 @@ export function mapProfile(row) {
     avatar: row.avatar,
     photos: parseJSON(row.photos, []),
     verified: !!row.verified,
-    online: !!row.online,
+    kycVerified: !!row.kyc_verified,
+    online: isOnline(row),
     lastActive: row.last_active,
     prefAgeMin: row.pref_age_min,
     prefAgeMax: row.pref_age_max,
     prefCountries: parseJSON(row.pref_countries, []),
     plan: row.plan || 'free',
   };
+}
+
+/**
+ * Profil tel que les autres membres le voient : sans date de naissance exacte
+ * (l'âge suffit) ni préférences de recherche, qui restent privées.
+ */
+export function mapPublicProfile(row) {
+  const profile = mapProfile(row);
+  if (!profile) return null;
+  const { birthdate, prefAgeMin, prefAgeMax, prefCountries, ...rest } = profile;
+  return rest;
 }
 
 export function publicUser(row) {

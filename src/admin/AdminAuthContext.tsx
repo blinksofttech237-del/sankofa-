@@ -48,7 +48,9 @@ export function AdminAuthProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const logout = useCallback(() => {
-    adminTokenStore.clear();
+    // Révocation côté serveur (best effort), puis nettoyage local immédiat.
+    if (adminTokenStore.get()) adminApi.logout().catch(() => undefined).finally(() => adminTokenStore.clear());
+    else adminTokenStore.clear();
     setAdmin(null);
   }, []);
 
@@ -68,6 +70,12 @@ export function AdminAuthProvider({ children }: { children: ReactNode }) {
       {children}
     </AdminAuthContext.Provider>
   );
+}
+
+/** Indique si l'administrateur connecté dispose d'un droit (miroir de la matrice serveur). */
+export function useCan(): (permission: string) => boolean {
+  const { admin } = useAdmin();
+  return (permission: string) => !!admin && (!admin.permissions || admin.permissions.includes(permission));
 }
 
 export function useAdmin(): AdminAuthValue {

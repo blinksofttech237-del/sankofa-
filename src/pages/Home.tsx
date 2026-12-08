@@ -98,7 +98,7 @@ const faqs = [
   {
     question: 'S’agit-il d’un vrai site de rencontres ?',
     answer:
-      'Sankofa est une démonstration produit complète : les paiements sont simulés, les profils sont fictifs et illustrés par des portraits générés par IA, et les messages reçus des membres de démonstration sont automatiques. Aucune donnée réelle n’est demandée.',
+      'Sankofa est une démonstration produit : les profils sont fictifs et illustrés par des portraits générés par IA, et les messages reçus des membres de démonstration sont automatiques. Les abonnements sont réglés par Mobile Money via SebPay.',
   },
 ];
 
@@ -306,7 +306,7 @@ export function HomePage() {
               <Link to="/tarifs" className="btn btn-gold">
                 Découvrir les formules <ArrowRight size={16} />
               </Link>
-              <span className="membership-note">Dès 2 $ / mois · débit automatique mensuel</span>
+              <span className="membership-note">Dès 2 $ / mois · 1 500 FCFA par Mobile Money</span>
             </div>
           </div>
           <div className="membership-cards">
@@ -339,8 +339,8 @@ export function HomePage() {
             <span className="eyebrow">Questions fréquentes</span>
             <h2>Vous vous demandez peut-être…</h2>
             <p>
-              Sankofa est une application de démonstration complète. Les profils sont fictifs, les paiements
-              simulés, et toutes les fonctionnalités sont explorables.
+              Sankofa est une application de démonstration : les profils sont fictifs et les paiements Mobile Money
+              sont sécurisés par SebPay.
             </p>
             <Link to="/securite" className="text-link">Notre approche de la sécurité <ArrowRight size={15} /></Link>
           </div>

@@ -47,7 +47,7 @@ export async function seedIfEmpty({ force = false } = {}) {
       tx
         .run(
           `INSERT INTO users (email, password_hash, plan, plan_months, plan_expires, auto_renew, incognito, notif_prefs, created_at, last_seen)
-           VALUES (?, ?, 'free', NULL, NULL, 1, 0, ?, ?, ?) RETURNING id`,
+           VALUES (?, ?, 'free', NULL, NULL, 0, 0, ?, ?, ?) RETURNING id`,
           email,
           passwordHash,
           JSON.stringify({ matches: true, messages: true, likes: true, newsletter: false }),
@@ -282,7 +282,7 @@ export async function seedIfEmpty({ force = false } = {}) {
       const expires = new Date();
       expires.setMonth(expires.getMonth() + 1);
       await tx.run(
-        `UPDATE users SET plan = ?, plan_months = 1, plan_expires = ?, auto_renew = 1 WHERE id = ?`,
+        `UPDATE users SET plan = ?, plan_months = 1, plan_expires = ?, auto_renew = 0 WHERE id = ?`,
         plan,
         expires.toISOString(),
         userId,
@@ -313,10 +313,12 @@ export async function seedIfEmpty({ force = false } = {}) {
     );
   });
 
-  generateAvatars(
-    people.filter((p) => !p.hasPhotos).map((p) => ({ id: p.id, gender: p.gender, avatarSeed: p.avatarSeed })),
-    { force: false },
-  );
+  if (!process.env.VERCEL) {
+    generateAvatars(
+      people.filter((p) => !p.hasPhotos).map((p) => ({ id: p.id, gender: p.gender, avatarSeed: p.avatarSeed })),
+      { force: false },
+    );
+  }
 
   console.log(`[seed] ${people.length} profils créés — démo : ${DEMO_EMAIL} / ${DEMO_PASSWORD}`);
   return true;

@@ -25,6 +25,7 @@ export interface Profile {
   avatar: string;
   photos: string[];
   verified: boolean;
+  kycVerified: boolean;
   online: boolean;
   lastActive: string | null;
   prefAgeMin?: number;
@@ -132,6 +133,8 @@ export interface ConversationListResponse {
 
 export interface MessagesResponse {
   messages: Message[];
+  /** Date du dernier de mes messages lu par l'autre membre (Gold/Platinum). */
+  readUpTo?: string | null;
   other: Profile | null;
   matched: boolean;
   canMessage: boolean;
@@ -199,6 +202,42 @@ export interface Plan {
   currency?: string;
   features: string[];
   prices?: Record<string, PlanPrice>;
+  localPrices?: Record<string, number>;
+}
+
+export interface MobileMoneyCountry {
+  code: string;
+  name: string;
+  currency: string;
+  prefix: string;
+}
+
+export interface PaymentOptions {
+  provider: 'sebpay';
+  enabled: boolean;
+  countries: MobileMoneyCountry[];
+  prices: Record<'gold' | 'platinum', Record<string, number>>;
+  currencies: string[];
+}
+
+export type SebpayPaymentStatus = 'pending' | 'approved' | 'rejected' | 'expired';
+
+export interface SebpayCheckoutResponse {
+  ok: boolean;
+  checkoutUrl: string;
+  sessionId: string;
+  reference: string;
+  amount: number;
+  currency: string;
+  country: string;
+}
+
+export interface SebpayConfirmResponse {
+  ok: boolean;
+  status: SebpayPaymentStatus;
+  retryable?: boolean;
+  checkoutUrl?: string | null;
+  me: MeResponse | null;
 }
 
 export interface BillingRecord {
@@ -208,11 +247,16 @@ export interface BillingRecord {
   amount: number;
   currency: string;
   status: string;
+  provider?: string;
+  reference?: string;
+  providerAmount?: number | null;
+  providerCurrency?: string | null;
   createdAt: string;
 }
 
 export interface BillingResponse {
   plans: Record<PlanId, Plan>;
+  payment: PaymentOptions;
   current: { plan: PlanId; planExpires: string | null; autoRenew: boolean };
   history: BillingRecord[];
 }
@@ -225,6 +269,7 @@ export interface AppConfig {
   seeking: string[];
   goals: string[];
   plans: Record<PlanId, Plan>;
+  payment: PaymentOptions;
   dailyLikeLimit: number;
 }
 
@@ -290,6 +335,7 @@ export interface KycResponse {
   kyc: KycSummary;
   detail: KycDetail | null;
   verified: boolean;
+  kycVerified: boolean;
   docTypes: KycDocTypeOption[];
 }
 

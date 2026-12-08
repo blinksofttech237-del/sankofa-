@@ -1,0 +1,8 @@
+.env
+.env.*
+!.env.example
+data
+server/uploads
+server/kyc-files
+.vercel
+.git

@@ -58,7 +58,7 @@ export function UpgradeDialog({ open, onClose, context = 'generic' }: UpgradeDia
         </button>
       </div>
       <span className="upgrade-note">
-        <Sparkles size={13} /> Paiement simulé dans cette démonstration.
+        <Sparkles size={13} /> Paiement Mobile Money sécurisé via SebPay.
       </span>
     </Modal>
   );

@@ -85,8 +85,8 @@ export function AdminsPage() {
   };
 
   const resetPassword = async (admin: Admin) => {
-    if (password.length < 8) {
-      push('error', 'Le mot de passe doit contenir au moins 8 caractères.');
+    if (password.length < 12 || !/[A-Za-z]/.test(password) || !/\d/.test(password)) {
+      push('error', 'Le mot de passe doit contenir au moins 12 caractères, dont une lettre et un chiffre.');
       return;
     }
     await patch(admin, { password }, 'Mot de passe réinitialisé.');
@@ -133,9 +133,9 @@ export function AdminsPage() {
                   value={newPassword}
                   onChange={(event) => setNewPassword(event.target.value)}
                   required
-                  minLength={8}
+                  minLength={12}
                   maxLength={72}
-                  placeholder="8 caractères minimum"
+                  placeholder="12 caractères, lettres et chiffres"
                 />
               </label>
               <label className="adm-field">
@@ -236,7 +236,7 @@ export function AdminsPage() {
                               value={password}
                               onChange={(event) => setPassword(event.target.value)}
                               placeholder={`Nouveau mot de passe pour ${admin.name}`}
-                              minLength={8}
+                              minLength={12}
                               autoFocus
                             />
                             <button type="button" className="adm-btn adm-btn-primary adm-btn-sm" onClick={() => resetPassword(admin)}>

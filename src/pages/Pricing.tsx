@@ -1,12 +1,13 @@
-import { useEffect, useMemo, useState, type FormEvent } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
+import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import {
   ArrowRight,
   Check,
-  CreditCard,
   Crown,
+  Globe2,
   LockKeyhole,
   ShieldCheck,
+  Smartphone,
   Sparkles,
   Star,
   X,
@@ -16,14 +17,49 @@ import { Modal } from '../components/Modal';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
 import { api, ApiError } from '../lib/api';
-import type { BillingResponse, Plan, PlanId } from '../lib/types';
-import { formatCardNumber, formatDate, formatExpiry, formatMoney, planLabel } from '../lib/utils';
+import type { BillingResponse, PaymentOptions, Plan, PlanId } from '../lib/types';
+import { formatDate, formatMoney, planLabel } from '../lib/utils';
 
 const planCurrency = (plan?: Plan) => plan?.currency ?? 'USD';
 
+const MOBILE_MONEY_COUNTRY_CODES: Record<string, string> = {
+  'Bénin': 'BJ',
+  'Burkina Faso': 'BF',
+  "Côte d'Ivoire": 'CI',
+  'Guinée-Bissau': 'GW',
+  Mali: 'ML',
+  Niger: 'NE',
+  Sénégal: 'SN',
+  Togo: 'TG',
+  Cameroun: 'CM',
+  'République centrafricaine': 'CF',
+  'Congo-Brazzaville': 'CG',
+  Gabon: 'GA',
+  'Guinée équatoriale': 'GQ',
+  Tchad: 'TD',
+};
+
+const BILLING_STATUS_LABELS: Record<string, string> = {
+  paid: 'Payé',
+  pending: 'En attente',
+  rejected: 'Refusé',
+  expired: 'Expiré',
+};
+
+function mobileMoneyDefault(countryName: string | undefined, payment: PaymentOptions) {
+  const mapped = countryName ? MOBILE_MONEY_COUNTRY_CODES[countryName] : undefined;
+  if (mapped && payment.countries.some((country) => country.code === mapped)) return mapped;
+  return payment.countries[0]?.code ?? '';
+}
+
+function billingStatusClass(status: string) {
+  if (status === 'paid') return 'status-paid';
+  if (status === 'pending') return 'status-pending';
+  return 'status-failed';
+}
+
 interface CheckoutState {
   plan: 'gold' | 'platinum';
-  months: number;
 }
 
 export function PricingPage({ embedded = false }: { embedded?: boolean }) {
@@ -35,11 +71,14 @@ export function PricingPage({ embedded = false }: { embedded?: boolean }) {
 }
 
 function PricingContent({ embedded = false }: { embedded?: boolean }) {
-  const { me, applyMe } = useAuth();
+  const { me } = useAuth();
   const { push } = useToast();
   const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
+  const cancelNotice = useRef(false);
   const [billing, setBilling] = useState<BillingResponse | null>(null);
   const [publicPlans, setPublicPlans] = useState<Record<PlanId, Plan> | null>(null);
+  const [publicPayment, setPublicPayment] = useState<PaymentOptions | null>(null);
   const [checkout, setCheckout] = useState<CheckoutState | null>(null);
   const [loading, setLoading] = useState(true);
 
@@ -54,7 +93,10 @@ function PricingContent({ embedded = false }: { embedded?: boolean }) {
     } else {
       api
         .config()
-        .then((config) => setPublicPlans(config.plans))
+        .then((config) => {
+          setPublicPlans(config.plans);
+          setPublicPayment(config.payment);
+        })
         .catch(() => undefined)
         .finally(() => setLoading(false));
     }
@@ -62,7 +104,15 @@ function PricingContent({ embedded = false }: { embedded?: boolean }) {
 
   useEffect(load, [me?.user.id, me?.user.plan, me?.user.planExpires]);
 
+  useEffect(() => {
+    if (searchParams.get('paiement') === 'annule' && !cancelNotice.current) {
+      cancelNotice.current = true;
+      push('info', 'Paiement annulé. Aucun montant n’a été débité.');
+    }
+  }, [searchParams, push]);
+
   const plans = billing?.plans ?? publicPlans;
+  const payment = billing?.payment ?? publicPayment;
   const currentPlan = me?.user.plan ?? 'free';
   const currentExpiry = me?.user.planExpires ?? null;
 
@@ -72,9 +122,21 @@ function PricingContent({ embedded = false }: { embedded?: boolean }) {
 
   const perks = useMemo(
     () => [
-      { icon: ShieldCheck, label: 'Paiement simulé', text: 'Aucune coordonnée bancaire réelle n’est demandée ni conservée.' },
-      { icon: LockKeyhole, label: 'Sans engagement', text: 'Vous gardez la main : renouvellement désactivable à tout moment.' },
-      { icon: Sparkles, label: 'Accès immédiat', text: 'Les fonctionnalités premium s’activent dès la validation.' },
+      {
+        icon: Smartphone,
+        label: 'Mobile Money',
+        text: 'Paiement sécurisé par SebPay avec votre opérateur (MTN, Moov, Orange…).',
+      },
+      {
+        icon: LockKeyhole,
+        label: 'Sans engagement',
+        text: 'Un paiement ponctuel pour 1 mois : aucun débit automatique.',
+      },
+      {
+        icon: Sparkles,
+        label: 'Accès immédiat',
+        text: 'Votre formule s’active dès la confirmation du paiement.',
+      },
     ],
     [],
   );
@@ -85,7 +147,16 @@ function PricingContent({ embedded = false }: { embedded?: boolean }) {
       navigate('/inscription');
       return;
     }
-    setCheckout({ plan, months: 1 });
+    if (!payment?.enabled) {
+      push('error', 'Les abonnements Mobile Money sont momentanément indisponibles.');
+      return;
+    }
+    setCheckout({ plan });
+  };
+
+  const localPrice = (plan?: Plan) => {
+    const amount = plan?.localPrices?.XOF;
+    return amount ? formatMoney(amount, 'XOF') : '';
   };
 
   return (
@@ -97,8 +168,8 @@ function PricingContent({ embedded = false }: { embedded?: boolean }) {
             <h1>Plus d’attention, plus de rencontres, <em>sans compromis.</em></h1>
             <p>
               Commencez gratuitement. Quand vous serez prêt à aller plus loin, Gold et Platinum ouvrent les portes
-              des likes reçus, de la messagerie illimitée et de la discrétion totale. Débit automatique mensuel, sans
-              engagement.
+              des likes reçus, de la messagerie illimitée et de la discrétion totale. Paiement Mobile Money sécurisé,
+              sans reconduction automatique.
             </p>
           </div>
         </section>
@@ -117,6 +188,12 @@ function PricingContent({ embedded = false }: { embedded?: boolean }) {
           )}
 
           {loading && <div className="pricing-loading">Chargement des offres…</div>}
+
+          {!loading && payment && !payment.enabled && (
+            <div className="pricing-alert" role="status">
+              Les abonnements Mobile Money sont momentanément indisponibles. Réessayez plus tard.
+            </div>
+          )}
 
           {plans && (
             <div className="plan-grid">
@@ -152,7 +229,8 @@ function PricingContent({ embedded = false }: { embedded?: boolean }) {
                   </header>
                   <div className="plan-price">
                     <strong>{formatMoney(gold.prices?.[1]?.perMonth ?? 0, planCurrency(gold))}</strong>
-                    <span>par mois · débit automatique mensuel</span>
+                    <span>par mois · paiement Mobile Money</span>
+                    {localPrice(gold) && <span className="plan-local-price">soit {localPrice(gold)} en FCFA</span>}
                   </div>
                   <ul className="plan-features">
                     {gold.features.map((feature) => (
@@ -178,7 +256,8 @@ function PricingContent({ embedded = false }: { embedded?: boolean }) {
                   </header>
                   <div className="plan-price">
                     <strong>{formatMoney(platinum.prices?.[1]?.perMonth ?? 0, planCurrency(platinum))}</strong>
-                    <span>par mois · débit automatique mensuel</span>
+                    <span>par mois · paiement Mobile Money</span>
+                    {localPrice(platinum) && <span className="plan-local-price">soit {localPrice(platinum)} en FCFA</span>}
                   </div>
                   <ul className="plan-features">
                     {platinum.features.map((feature) => (
@@ -229,7 +308,7 @@ function PricingContent({ embedded = false }: { embedded?: boolean }) {
               <div className="billing-history-head">
                 <div>
                   <h3>Historique de facturation</h3>
-                  <p>Paiements simulés associés à votre compte.</p>
+                  <p>Paiements Mobile Money associés à votre compte.</p>
                 </div>
                 <span className="billing-current">
                   Formule : <strong>{planLabel(currentPlan)}</strong>
@@ -245,15 +324,25 @@ function PricingContent({ embedded = false }: { embedded?: boolean }) {
                       <tr><th>Date</th><th>Formule</th><th>Durée</th><th>Montant</th><th>Statut</th></tr>
                     </thead>
                     <tbody>
-                      {billing.history.map((record) => (
-                        <tr key={record.id}>
-                          <td>{formatDate(record.createdAt)}</td>
-                          <td>{planLabel(record.plan)}</td>
-                          <td>{record.months} mois</td>
-                          <td>{formatMoney(record.amount, record.currency)}</td>
-                          <td><span className="status-paid">{record.status === 'paid' ? 'Payé' : record.status}</span></td>
-                        </tr>
-                      ))}
+                      {billing.history.map((record) => {
+                        const displayed =
+                          record.providerAmount != null && record.providerCurrency
+                            ? formatMoney(record.providerAmount, record.providerCurrency)
+                            : formatMoney(record.amount, record.currency);
+                        return (
+                          <tr key={record.id}>
+                            <td>{formatDate(record.createdAt)}</td>
+                            <td>{planLabel(record.plan)}</td>
+                            <td>{record.months} mois</td>
+                            <td>{displayed}</td>
+                            <td>
+                              <span className={billingStatusClass(record.status)}>
+                                {BILLING_STATUS_LABELS[record.status] ?? record.status}
+                              </span>
+                            </td>
+                          </tr>
+                        );
+                      })}
                     </tbody>
                   </table>
                 </div>
@@ -262,25 +351,18 @@ function PricingContent({ embedded = false }: { embedded?: boolean }) {
           )}
 
           <p className="pricing-note">
-            <ShieldCheck size={15} /> Démonstration : les prix et paiements sont fictifs. Aucun prélèvement réel n’est
-            effectué et aucune donnée bancaire n’est envoyée au serveur.
+            <ShieldCheck size={15} /> Paiements traités par SebPay via Mobile Money. Les prix en dollars sont
+            indicatifs ; le débit est effectué en FCFA. Aucune donnée de carte bancaire n’est collectée.
           </p>
         </div>
       </section>
 
-      {checkout && (
+      {checkout && payment && (
         <CheckoutModal
           plan={checkout.plan}
-          months={checkout.months}
-          price={plans?.[checkout.plan]?.prices?.[checkout.months]?.total ?? 0}
-          currency={planCurrency(plans?.[checkout.plan])}
+          payment={payment}
+          defaultCountry={mobileMoneyDefault(me?.profile.country, payment)}
           onClose={() => setCheckout(null)}
-          onSuccess={(response) => {
-            applyMe(response);
-            setCheckout(null);
-            push('success', `Abonnement ${planLabel(checkout.plan)} activé. Profitez de toutes les fonctionnalités !`);
-            load();
-          }}
         />
       )}
     </div>
@@ -289,39 +371,34 @@ function PricingContent({ embedded = false }: { embedded?: boolean }) {
 
 interface CheckoutModalProps {
   plan: 'gold' | 'platinum';
-  months: number;
-  price: number;
-  currency: string;
+  payment: PaymentOptions;
+  defaultCountry: string;
   onClose: () => void;
-  onSuccess: (response: Awaited<ReturnType<typeof api.checkout>>) => void;
 }
 
-function CheckoutModal({ plan, months, price, currency, onClose, onSuccess }: CheckoutModalProps) {
-  const [card, setCard] = useState('');
-  const [expiry, setExpiry] = useState('');
-  const [cvc, setCvc] = useState('');
-  const [name, setName] = useState('');
+function CheckoutModal({ plan, payment, defaultCountry, onClose }: CheckoutModalProps) {
+  const [countryCode, setCountryCode] = useState(defaultCountry);
   const [error, setError] = useState('');
   const [pending, setPending] = useState(false);
 
+  const country = payment.countries.find((item) => item.code === countryCode) ?? payment.countries[0];
+  const amount = country ? payment.prices[plan]?.[country.currency] ?? 0 : 0;
+
   const submit = async (event: FormEvent) => {
     event.preventDefault();
-    const digits = card.replace(/\D/g, '');
-    if (digits.length !== 16) return setError('Le numéro de carte doit contenir 16 chiffres.');
-    if (!/^\d{2}\/\d{2}$/.test(expiry)) return setError('Date d’expiration invalide (MM/AA).');
-    const month = Number(expiry.slice(0, 2));
-    if (month < 1 || month > 12) return setError('Mois d’expiration invalide.');
-    if (!/^\d{3,4}$/.test(cvc)) return setError('Le cryptogramme doit contenir 3 ou 4 chiffres.');
-    if (name.trim().length < 2) return setError('Indiquez le nom inscrit sur la carte.');
+    if (!payment.enabled) return setError('Le paiement Mobile Money n’est pas configuré.');
+    if (!country) return setError('Choisissez votre pays Mobile Money.');
     setError('');
     setPending(true);
     try {
-      await new Promise((resolve) => setTimeout(resolve, 850));
-      const response = await api.checkout(plan, months);
-      onSuccess(response);
+      const response = await api.startSebpayCheckout({ plan, country: country.code });
+      const target = new URL(response.checkoutUrl, window.location.href);
+      if (target.protocol !== 'https:' && target.hostname !== 'localhost') {
+        throw new Error('Adresse de paiement non sécurisée.');
+      }
+      window.location.assign(target.toString());
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'Paiement simulé impossible. Réessayez.');
-    } finally {
+      setError(err instanceof ApiError ? err.message : 'Impossible de démarrer le paiement Mobile Money.');
       setPending(false);
     }
   };
@@ -332,7 +409,7 @@ function CheckoutModal({ plan, months, price, currency, onClose, onSuccess }: Ch
         <span className={`plan-icon ${plan}`}>{plan === 'gold' ? <Star size={18} /> : <Crown size={18} />}</span>
         <div>
           <h2>Abonnement {planLabel(plan)}</h2>
-          <p>{months} mois · débit automatique mensuel, sans engagement</p>
+          <p>1 mois · paiement Mobile Money unique, sans reconduction</p>
         </div>
         <button type="button" className="checkout-close" onClick={onClose} aria-label="Fermer" disabled={pending}>
           <X size={18} />
@@ -341,14 +418,14 @@ function CheckoutModal({ plan, months, price, currency, onClose, onSuccess }: Ch
 
       <div className="checkout-summary">
         <span>Total à régler</span>
-        <strong>{formatMoney(price, currency)}</strong>
+        <strong>{formatMoney(amount, country?.currency ?? 'XOF')}</strong>
       </div>
 
       <div className="checkout-demo-note">
-        <ShieldCheck size={16} />
+        <Smartphone size={16} />
         <span>
-          Paiement simulé. N’utilisez pas de vraies coordonnées bancaires — rien n’est transmis à un prestataire de
-          paiement.
+          Vous serez redirigé vers la page sécurisée SebPay pour choisir votre opérateur Mobile Money et confirmer le
+          paiement avec votre code. Aucune donnée de carte bancaire n’est demandée.
         </span>
       </div>
 
@@ -356,47 +433,27 @@ function CheckoutModal({ plan, months, price, currency, onClose, onSuccess }: Ch
 
       <form onSubmit={submit} className="form-stack" noValidate>
         <label className="field">
-          <span>Numéro de carte</span>
+          <span>Pays Mobile Money</span>
           <span className="field-input">
-            <CreditCard size={16} />
-            <input
-              inputMode="numeric"
-              value={card}
-              onChange={(event) => setCard(formatCardNumber(event.target.value))}
-              placeholder="4242 4242 4242 4242"
-              autoComplete="off"
-            />
+            <Globe2 size={16} />
+            <select
+              value={country?.code ?? ''}
+              onChange={(event) => setCountryCode(event.target.value)}
+              disabled={pending}
+            >
+              {payment.countries.map((item) => (
+                <option key={item.code} value={item.code}>
+                  {item.name} — {item.currency}
+                </option>
+              ))}
+            </select>
           </span>
         </label>
-        <div className="form-grid">
-          <label className="field">
-            <span>Expiration</span>
-            <input
-              inputMode="numeric"
-              value={expiry}
-              onChange={(event) => setExpiry(formatExpiry(event.target.value))}
-              placeholder="MM/AA"
-              autoComplete="off"
-            />
-          </label>
-          <label className="field">
-            <span>Cryptogramme</span>
-            <input
-              inputMode="numeric"
-              value={cvc}
-              onChange={(event) => setCvc(event.target.value.replace(/\D/g, '').slice(0, 4))}
-              placeholder="123"
-              autoComplete="off"
-            />
-          </label>
-        </div>
-        <label className="field">
-          <span>Nom sur la carte</span>
-          <input value={name} onChange={(event) => setName(event.target.value)} placeholder="KOFI MENSAH" autoComplete="off" />
-        </label>
-        <button type="submit" className="btn btn-primary btn-block" disabled={pending}>
-          {pending ? 'Validation du paiement simulé…' : `Payer ${formatMoney(price, currency)}`}
-          {!pending && <LockKeyhole size={16} />}
+        <button type="submit" className="btn btn-primary btn-block" disabled={pending || !payment.enabled}>
+          {pending
+            ? 'Redirection vers SebPay…'
+            : `Payer ${formatMoney(amount, country?.currency ?? 'XOF')}`}
+          {!pending && <ArrowRight size={16} />}
         </button>
       </form>
     </Modal>

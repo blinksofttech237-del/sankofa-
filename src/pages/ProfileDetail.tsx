@@ -24,8 +24,8 @@ import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
 import { api, ApiError } from '../lib/api';
 import type { Profile } from '../lib/types';
-import { ageFromBirthdate, cx, formatDate, lastActiveLabel, planLabel } from '../lib/utils';
-import { CompatRing, PlanBadge, VerifiedBadge } from '../components/Badges';
+import { cx, lastActiveLabel, planLabel } from '../lib/utils';
+import { CompatRing, KycVerifiedBadge, PlanBadge, VerifiedBadge } from '../components/Badges';
 import { EmptyState } from '../components/EmptyState';
 import { Modal } from '../components/Modal';
 import { MatchModal } from '../components/MatchModal';
@@ -246,7 +246,7 @@ export function ProfileDetailPage() {
               </>
             )}
             <div className="detail-photo-badges">
-              {profile.verified && <VerifiedBadge />}
+              {profile.kycVerified ? <KycVerifiedBadge /> : profile.verified && <VerifiedBadge />}
               <PlanBadge plan={profile.plan} />
             </div>
           </div>
@@ -326,14 +326,18 @@ export function ProfileDetailPage() {
           <div className="detail-headline">
             <div className="detail-name-row">
               <h1>{profile.firstName}, {profile.age}</h1>
-              {profile.verified && <BadgeCheck size={22} className="detail-verified" />}
+              {profile.kycVerified ? (
+                <ShieldCheck size={22} className="detail-verified detail-kyc" />
+              ) : (
+                profile.verified && <BadgeCheck size={22} className="detail-verified" />
+              )}
             </div>
             <p className="detail-location"><MapPin size={15} /> {profile.city}, {profile.country}</p>
             {profile.headline && <p className="detail-tagline">« {profile.headline} »</p>}
             <div className="detail-meta">
               <span>{planLabel(profile.plan)}</span>
               <span>{profile.relationshipGoal}</span>
-              {profile.birthdate && <span>{ageFromBirthdate(profile.birthdate)} ans · né(e) le {formatDate(profile.birthdate, { day: 'numeric', month: 'long' })}</span>}
+              {profile.age ? <span>{profile.age} ans</span> : null}
             </div>
           </div>
 

@@ -45,11 +45,16 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
   if (options.body !== undefined) headers['Content-Type'] = 'application/json';
   const token = adminTokenStore.get();
   if (options.auth !== false && token) headers.Authorization = `Bearer ${token}`;
-  const response = await fetch(`${BASE}${path}`, {
-    method: options.method ?? 'GET',
-    headers,
-    body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
-  });
+  let response: Response;
+  try {
+    response = await fetch(`${BASE}${path}`, {
+      method: options.method ?? 'GET',
+      headers,
+      body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+    });
+  } catch {
+    throw new AdminApiError('Serveur injoignable. Vérifiez votre connexion.', 0);
+  }
   let data: unknown = null;
   if (response.status !== 204) data = await response.json().catch(() => null);
   if (!response.ok) {
@@ -80,6 +85,8 @@ export interface Admin {
   active: boolean;
   createdAt: string;
   lastLogin: string | null;
+  /** Droits accordés par le serveur selon le rôle (ex. « kyc.review »). */
+  permissions?: string[];
 }
 
 export interface Pagination {
@@ -326,6 +333,8 @@ export const adminApi = {
 
   me: () => request<{ admin: Admin }>('/auth/me'),
 
+  logout: () => request<{ ok: boolean }>('/auth/logout', { method: 'POST' }),
+
   dashboard: () => request<AdminDashboard>('/dashboard'),
 
   users: (params: Record<string, string | number | undefined>) =>
@@ -385,6 +394,10 @@ export const adminApi = {
         amount: number;
         currency: string;
         status: string;
+        provider: string;
+        reference: string;
+        providerAmount: number | null;
+        providerCurrency: string | null;
         createdAt: string;
       }>;
       stats: {
@@ -392,6 +405,8 @@ export const adminApi = {
         payments: number;
         premium: number;
         autoRenew: number;
+        sebpayPayments: number;
+        pendingCheckouts: number;
         byPlan: Array<{ plan: string; count: number; revenue: number }>;
       };
       pagination: Pagination;

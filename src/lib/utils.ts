@@ -113,23 +113,29 @@ export function isPremium(plan?: string): boolean {
   return plan === 'gold' || plan === 'platinum';
 }
 
-export function formatCardNumber(value: string): string {
-  return value
-    .replace(/\D/g, '')
-    .slice(0, 16)
-    .replace(/(.{4})/g, '$1 ')
-    .trim();
-}
-
-export function formatExpiry(value: string): string {
-  const digits = value.replace(/\D/g, '').slice(0, 4);
-  if (digits.length <= 2) return digits;
-  return `${digits.slice(0, 2)}/${digits.slice(2)}`;
-}
-
 export function normalize(value: string): string {
   return value
     .normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '')
     .toLowerCase();
+}
+
+/** Même règle que le serveur : 8 à 72 caractères, au moins une lettre et un chiffre. */
+export function passwordIssue(password: string, min = 8): string | null {
+  if (password.length < min) return `Au moins ${min} caractères.`;
+  if (password.length > 72) return '72 caractères maximum.';
+  if (!/[A-Za-zÀ-ÿ]/.test(password) || !/\d/.test(password)) return 'Au moins une lettre et un chiffre.';
+  return null;
+}
+
+/** Score indicatif de 0 (vide) à 4 (excellent). */
+export function passwordScore(password: string): number {
+  if (!password) return 0;
+  let score = 0;
+  if (password.length >= 8) score += 1;
+  if (password.length >= 12) score += 1;
+  if (/[a-zà-ÿ]/.test(password) && /[A-ZÀ-Ý]/.test(password)) score += 1;
+  if (/\d/.test(password) && /[^A-Za-zÀ-ÿ0-9]/.test(password)) score += 1;
+  if (passwordIssue(password)) score = Math.min(score, 1);
+  return Math.max(1, Math.min(4, score));
 }

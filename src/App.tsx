@@ -15,6 +15,7 @@ import { ProfileDetailPage } from './pages/ProfileDetail';
 import { MatchesPage } from './pages/Matches';
 import { MessagesPage } from './pages/Messages';
 import { NotificationsPage } from './pages/Notifications';
+import { PaymentReturnPage } from './pages/PaymentReturn';
 import { SettingsPage } from './pages/Settings';
 import { useAdmin } from './admin/AdminAuthContext';import { AdminLogin } from './admin/AdminLogin';
 import { AdminLayout } from './admin/AdminLayout';
@@ -135,6 +136,7 @@ export default function App() {
           <Route path="/messages" element={<Shell><MessagesPage /></Shell>} />
           <Route path="/messages/:id" element={<Shell><MessagesPage /></Shell>} />
           <Route path="/notifications" element={<Shell><NotificationsPage /></Shell>} />
+          <Route path="/paiement/retour" element={<Shell><PaymentReturnPage /></Shell>} />
           <Route path="/parametres" element={<Shell><SettingsPage /></Shell>} />
         </Route>
 
